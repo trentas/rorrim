@@ -1,0 +1,140 @@
+# rorrim
+
+`mirror` spelled backwards. An absurdly fast re-implementation of lftp's
+`mirror -c` in Rust, for SFTP, FTP/FTPS, HTTP(S) and local sources.
+
+```sh
+rorrim -c sftp://user@seedbox/home/user/done .      # = lftp's  mirror -c .
+rorrim -c ftpes://user:pass@host/pub/iso            # into ./iso (explicit TLS)
+rorrim -c -e https://mirror.example/debian/pool/ dl/
+rorrim -c --dry-run sftp://host/data .
+```
+
+It keeps lftp's decision rules (what counts as "same", when a partial file is
+continued, what `-e` deletes, include/exclude semantics) and its on-disk resume
+format (`.lftp-pget-status`), so you can interrupt rorrim and finish with lftp,
+or the other way round. The protocol and scheduling layers are new and built for
+throughput.
+
+## How `lftp mirror -c .` works
+
+Read from `MirrorJob.cc`, `FileSet.cc` and `pgetJob.cc` (lftp 4.9):
+
+* **Source and target.** `mirror [opts] [source [target]]`: the source is
+  remote and the target is local. A missing target means the base name of the
+  source. `.` means the current directory. If the target ends in `/`, the
+  source's base name is appended. So `mirror -c .` mirrors the remote cwd into
+  the local cwd.
+* **Comparison** (`FileInfo::SameAs`). Directories are never "same", so they
+  are always recursed. Symlinks are compared by target. Files are compared by
+  mtime within the coarser precision of the two sides (`ts_prec`: 0 for
+  exact times, 30 s for `ls` lines with `HH:MM`, 12 h for year-only lines),
+  then by size. `--ignore-time` and `--ignore-size` drop one test each.
+  `--only-newer` ignores both when the source is older. `--only-missing`
+  treats any existing file as same.
+* **`-c` (continue).** A differing file is *resumed* instead of re-downloaded
+  when the local file is a regular file, `remote.mtime + prec < local.mtime - prec`,
+  and `remote.size >= local.size`. A partial download keeps the mtime of the
+  moment it was interrupted, while a finished one gets the remote mtime. A
+  file that is newer locally and not bigger is therefore treated as partial. If
+  the remote changed after the partial was written (remote newer), it is *not*
+  resumed, because the two versions would be spliced together.
+* **Otherwise** the old file is removed, then downloaded again. `--overwrite`
+  truncates it in place instead. After the download the local mtime (and
+  permissions, minus umask and suid bits) is set from the remote.
+* **Segmented downloads (pget)** write `<file>.lftp-pget-status`:
+  `size=N` plus `i.pos=`/`i.limit=` per unfinished range. `-c` resumes exactly
+  those ranges.
+* **`-e`** deletes local entries missing at the source. This happens after the
+  transfers, and never deletes entries excluded by patterns unless
+  `--delete-excluded` is given.
+* **Patterns**: the last matching `-i/-x/-I/-X` wins. When nothing matches, the
+  path is included only if the first pattern is an exclude. Directories are
+  matched with a trailing `/`. `mirror:exclude-regex` defaults to
+  `(^|/)(\.in\.|\.nfs)`.
+
+## Why it is fast
+
+| | lftp | rorrim |
+|---|---|---|
+| Parallelism | `-P 1`, one file per connection | 32 streams for sftp/http, 16 for ftp, 8 local |
+| Large files | `--use-pget-n`, fixed split decided up front | **work stealing**: an idle stream takes over part of the range with the longest time left (rate measured per range), until the end of the job. The cut is proportional to speed, so both sides finish together: a stalled stream gives up almost all of its range. It does not split when the rest would finish sooner than a new connection could start |
+| SFTP reads | 32 KiB × 16 in flight per file | server max (255 KiB on OpenSSH via `limits@openssh.com`) × 16, requests multiplexed by id |
+| SFTP connections | one per transfer | up to 8 ssh sessions shared by every stream, opened on demand. Streams move to a less loaded session as soon as one appears |
+| Directory scan | sequential per job | many listings in flight, local and remote listed together. HTTP: sizes and dates from the index when exact (nginx), `HEAD` only otherwise |
+| Pipeline | scan dir, transfer, next dir | transfers start as soon as the first listing is compared |
+| Writes | sequential | positioned `pwrite` with double buffering off the async threads |
+| FTP round trips | `PASV`, `RETR`, then `MDTM` one at a time | `EPSV` + `RETR` + `MDTM` in one write; `MLSD <path>` without `CWD` |
+| FTP | — | EPSV/PASV ignoring NATed addresses, REST+ABOR ranges, adapts to "too many connections" |
+
+## Benchmarks
+
+lftp 4.9.3 against rorrim with default options, both on macOS. The servers run
+in local containers with 20 ms of netem delay (about 25 ms RTT): OpenSSH
+(atmoz/sftp), vsftpd (LIST only, minute timestamps) and nginx autoindex. The
+data is 1 GiB (4 × 256 MiB) and 500 files of 1–64 KiB in 10 directories. Each
+time is the median of 3 interleaved runs (5 for FTP 1 GiB). Every run was
+checked byte for byte against the source.
+
+| Case | lftp `mirror -c` | lftp, tuned | rorrim `-c` | vs lftp | vs tuned |
+|---|---:|---:|---:|---:|---:|
+| SFTP, 1 GiB | 64.33 s | 8.11 s ¹ | **5.86 s** | 11× | 1.4× |
+| SFTP, 500 files | 42.94 s | 3.90 s ² | **1.76 s** | 24× | 2.2× |
+| SFTP, re-run, nothing changed | 2.08 s | | **0.74 s** | 2.8× | |
+| FTP, 1 GiB ³ | 13.82 s | 2.53 s ¹ | **1.76 s** | 7.9× | 1.4× |
+| FTP, 500 files | 81.18 s | 6.62 s ² | **5.01 s** | 16× | 1.3× |
+| FTP, re-run, nothing changed | 14.82 s | | **0.81 s** | 18× | |
+| HTTP, 1 GiB | 8.90 s | 2.71 s ¹ | **1.83 s** | 4.9× | 1.5× |
+| HTTP, 500 files | 15.53 s | 1.18 s ² | **0.69 s** | 22× | 1.7× |
+
+¹ `-P4 --use-pget-n=4`  ² `-P16`  ³ This link was noisy: lftp tuned ranged
+from 1.68 to 10.67 s and rorrim from 1.62 to 3.34 s.
+
+The FTP re-run gap comes from lftp asking `MDTM` for every file when `LIST`
+times are imprecise. rorrim compares within the listing's precision and stores
+the exact time at download.
+
+## Options
+
+Same names as lftp's `mirror` where they exist:
+
+```
+-c, --continue          resume partial files            -e, --delete           delete extraneous local files
+-n, --only-newer        only newer files                --delete-excluded      also delete excluded ones
+    --only-missing      only files missing locally      --only-existing        only files that exist locally
+    --ignore-time       compare size only               --ignore-size          compare time only
+    --transfer-all      transfer everything             --overwrite            truncate instead of unlink
+-p, --no-perms          don't set permissions           --no-umask             don't apply umask
+-s, --allow-suid        keep setuid/setgid              --no-symlinks          skip symlinks
+-L, --dereference       follow symlinks (sftp, local)   -r, --no-recursion     don't descend
+-i/-x RX                include/exclude regex           -I/-X GP               include/exclude glob
+-P, --parallel N        concurrent streams              --use-pget-n N         max segments per file (1 = off)
+    --min-chunk SIZE    smallest split (default 1M)     --connections N        server connections
+    --dry-run           print the plan (= --just-print) -v/-vv/-vvv            more detail
+-u USER[,PASS]          login                           -k, --insecure         accept any TLS certificate
+-o, --ssh-opt OPT       extra ssh -o option             --ssh-program PROG     ssh binary
+```
+
+URLs: `sftp://`, `ftp://`, `ftpes://` (AUTH TLS), `ftps://` (implicit TLS,
+port 990), `http://`, `https://`, `file://` or a plain path. Paths are absolute;
+`sftp://host/~/dir` is relative to the home directory. Passwords can come from
+the URL, `-u user,pass` or `RORRIM_PASSWORD`. For SFTP, rorrim runs your `ssh`,
+so keys, agent, `~/.ssh/config` and ProxyJump work. A password is handed to ssh
+through `SSH_ASKPASS`, so no tty is needed.
+
+## Differences from lftp
+
+* `-P` counts streams rather than files. Large files are split automatically:
+  `--use-pget-n 1` turns that off.
+* FTP LIST-only servers (vsftpd): after each download rorrim asks `MDTM` for
+  the exact time. It is used only when it agrees with the listing, so servers
+  that list in local time stay self-consistent.
+* The local side of a mirror is always the target. Reverse mirroring
+  (`-R`, upload) is not implemented yet.
+
+## Build and test
+
+```sh
+cargo build --release
+cargo test            # unit tests + end-to-end tests through the binary
+```
