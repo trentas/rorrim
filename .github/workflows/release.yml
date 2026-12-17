@@ -16,6 +16,8 @@ permissions:
 
 env:
   PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+  # Push the cask to the tap: on a release, when the deploy key is set up.
+  TAP_PUSH: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
 
 jobs:
   goreleaser:
@@ -65,7 +67,7 @@ jobs:
           #   ssh-keygen -t ed25519 -f k -N ''
           #   gh api repos/trentas/homebrew-tap/keys -f title='goreleaser — rorrim releases' -f key="$(cat k.pub)" -F read_only=false
           #   gh secret set HOMEBREW_TAP_DEPLOY_KEY --repo trentas/rorrim < k
-          HOMEBREW_TAP_DEPLOY_KEY: ${{ env.PUBLISH == 'true' && secrets.HOMEBREW_TAP_DEPLOY_KEY || 'unused' }}
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY || 'unused' }}
 
       - name: list what was built
         run: |
@@ -73,8 +75,12 @@ jobs:
           for a in dist/*.tar.gz; do echo "== $a"; tar tzf "$a"; done
           cat dist/homebrew/Casks/rorrim.rb
 
+      - name: say when the tap was not updated
+        if: env.PUBLISH == 'true' && env.TAP_PUSH != 'true'
+        run: |
+          echo "::warning::HOMEBREW_TAP_DEPLOY_KEY is not set, so the cask was not pushed. Commit Casks/rorrim.rb from this run's dist artifact to trentas/homebrew-tap."
+
       - uses: actions/upload-artifact@v4
-        if: env.PUBLISH != 'true'
         with:
           name: dist
           path: |
