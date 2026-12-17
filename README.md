@@ -1,5 +1,8 @@
 # rorrim
 
+[![CI](https://github.com/trentas/rorrim/actions/workflows/ci.yml/badge.svg)](https://github.com/trentas/rorrim/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 `mirror` spelled backwards. An absurdly fast re-implementation of lftp's
 `mirror -c` in Rust, for SFTP, FTP/FTPS, HTTP(S) and local sources.
 
@@ -15,6 +18,20 @@ continued, what `-e` deletes, include/exclude semantics) and its on-disk resume
 format (`.lftp-pget-status`), so you can interrupt rorrim and finish with lftp,
 or the other way round. The protocol and scheduling layers are new and built for
 throughput.
+
+![rorrim's live view, mirroring 467 MiB over HTTP with 32 streams](docs/live-view.png)
+
+## Install
+
+rorrim runs on Linux and macOS (it relies on Unix file APIs, so Windows is not
+supported). With Rust 1.88 or newer:
+
+```sh
+cargo install --locked --git https://github.com/trentas/rorrim
+```
+
+Or from a clone: `./configure && make && sudo make install`. See
+[Build and install](#build-and-install) for the packages each distribution needs.
 
 ## How `lftp mirror -c .` works
 
@@ -129,7 +146,8 @@ through `SSH_ASKPASS`, so no tty is needed.
 ## Live view
 
 On a terminal, rorrim shows a full-screen live view (on stderr) once a run has
-lasted a moment. It is built around what rorrim does differently:
+lasted a moment, as in the screenshot above. It is built around what rorrim
+does differently:
 
 * **In flight**: one bar per file, each part painted in the color of the
   stream fetching it, with a bright head where that stream is writing. When an
@@ -245,3 +263,16 @@ plus end-to-end tests through the binary).
 * **A tree copied from another machine**: run `make clean` first. A `target/`
   built on another OS or architecture is of no use, and it can take more than a
   GiB.
+
+## Contributing
+
+Bug reports and pull requests are welcome. Before sending a change, run
+`make check` (or `cargo test`) and `cargo clippy --all-targets`. The tests
+start their own HTTP servers on localhost and need no network access.
+Performance changes are easiest to review with numbers: interleaved runs of
+the old and new binary against the same server, as in the benchmarks above.
+
+## License
+
+MIT, see [LICENSE](LICENSE). rorrim is an independent project, not affiliated
+with lftp.
