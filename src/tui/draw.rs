@@ -282,6 +282,11 @@ fn header(b: &mut Buffer, r: Rect, m: &Model) {
         right.push(seg("▌▌ paused", if on { loud(k::WARN) } else { bold(k::DIM) }));
         right.push(seg("  ·  ", st(k::FAINT)));
     }
+    if let Some(cap) = m.throttled {
+        let label = if r.width >= 110 { format!("server throttling: {cap} at a time") } else { format!("throttled: {cap}") };
+        right.push(seg(label, bold(k::WARN)));
+        right.push(seg("  ·  ", st(k::FAINT)));
+    }
     right.push(seg(m.lanes_on.to_string(), bold(k::TEXT)));
     right.push(seg(format!("/{} streams", m.lanes), st(k::DIM)));
     right.push(seg("  ·  ", st(k::FAINT)));
@@ -660,6 +665,9 @@ fn streams(b: &mut Buffer, r: Rect, m: &Model) {
     let mut extra = format!("{busy} busy");
     if stalled > 0 {
         extra += &format!(" · {stalled} stalled");
+    }
+    if m.lanes_open < m.lanes_on {
+        extra += &format!(" · {} held back", m.lanes_on - m.lanes_open);
     }
     if m.lanes_on < n {
         extra += &format!(" · {} parked", n - m.lanes_on);

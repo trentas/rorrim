@@ -328,3 +328,99 @@ fn http_stalled_range_is_taken_over() {
     assert_eq!(fs::read(dst.join("f.bin")).unwrap(), body);
     assert!(!dst.join("f.bin.lftp-pget-status").exists());
 }
+
+/// Serves `files` (name, body) and answers 429 to any request beyond `limit`
+/// in flight. Returns the port and the counts of requests refused, and of the
+/// most in flight at once.
+fn throttling_http_server(files: Vec<(String, Vec<u8>)>, limit: usize) -> (u16, std::sync::Arc<[std::sync::atomic::AtomicUsize; 2]>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let files = Arc::new(files);
+    let inflight = Arc::new(Mutex::new(0usize));
+    let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let ret = counts.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let (files, inflight, counts) = (files.clone(), inflight.clone(), counts.clone());
+            std::thread::spawn(move || {
+                let mut rd = BufReader::new(conn.try_clone().unwrap());
+                let (mut line, mut range) = (String::new(), None);
+                rd.read_line(&mut line).unwrap();
+                let path = line.split(' ').nth(1).unwrap_or("/").to_string();
+                loop {
+                    let mut h = String::new();
+                    if rd.read_line(&mut h).unwrap() <= 2 {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        let (a, b) = v.trim().split_once('-').unwrap();
+                        range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().ok()));
+                    }
+                }
+                {
+                    let mut n = inflight.lock().unwrap();
+                    if *n >= limit {
+                        counts[0].fetch_add(1, SeqCst);
+                        let _ = write!(conn, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    *n += 1;
+                    counts[1].fetch_max(*n, SeqCst);
+                }
+                if path == "/" {
+                    let mut page = String::from("<html><body><pre>");
+                    for (name, body) in files.iter() {
+                        page += &format!("<a href=\"{name}\">{name}</a>    14-Nov-2023 22:13    {}\n", body.len());
+                    }
+                    page += "</pre></body></html>";
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+                } else if let Some((_, body)) = files.iter().find(|(n, _)| path[1..] == *n) {
+                    let (a, b) = range.map_or((0, body.len() - 1), |(a, b)| (a, b.unwrap_or(body.len() - 1)));
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nLast-Modified: Tue, 14 Nov 2023 22:13:20 GMT\r\nConnection: close\r\n\r\n",
+                        b - a + 1,
+                        body.len()
+                    );
+                    // Slow enough for requests to overlap.
+                    for piece in body[a..=b].chunks(64 << 10) {
+                        if conn.write_all(piece).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                } else {
+                    let _ = write!(conn, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                let _ = conn.flush();
+                *inflight.lock().unwrap() -= 1;
+            });
+        }
+    });
+    (port, ret)
+}
+
+#[test]
+fn http_throttled_mirror_slows_down_and_completes() {
+    let t = tempfile::tempdir().unwrap();
+    let dst = t.path().join("dst");
+    let mut files: Vec<(String, Vec<u8>)> = (0..24).map(|i| (format!("s{i:02}.bin"), data(200_000 + i * 1000, i as u64))).collect();
+    files.push(("big.bin".into(), data(6 << 20, 99)));
+    let (port, counts) = throttling_http_server(files.clone(), 3);
+    let url = format!("http://127.0.0.1:{port}/");
+    let (ok, out) = rorrim(&["-P", "8", &url, dst.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    let refused = counts[0].load(std::sync::atomic::Ordering::SeqCst);
+    assert!(refused > 0, "the server never refused: {out}");
+    assert!(out.contains("the server is refusing requests"), "{out}");
+    assert!(!out.contains("Too Many Requests"), "a refusal became an error: {out}");
+    for (name, body) in &files {
+        assert_eq!(&fs::read(dst.join(name)).unwrap(), body, "{name}");
+        assert!(!dst.join(format!("{name}.lftp-pget-status")).exists());
+    }
+}

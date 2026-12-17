@@ -68,6 +68,7 @@ Read from `MirrorJob.cc`, `FileSet.cc` and `pgetJob.cc` (lftp 4.9):
 | FTP | — | EPSV/PASV ignoring NATed addresses, REST+ABOR ranges, adapts to "too many connections" |
 | Stalled connections | wait for `net:timeout` | HTTP: once a range's data has stopped for 2 s and a stream is idle, that stream takes the whole rest of the range and the stalled request is dropped, instead of waiting for the timeout (60 s) |
 | HTTP connections | HTTP/1.1 | HTTP/1.1, one TCP connection per stream. HTTP/2 would put every stream on one connection and cap the job at one flow's speed: 20× slower over a link limited per connection, 3× at 100 ms RTT |
+| Busy servers (HTTP 429, 503) | retried like any error, `--retries` times | the server's `Retry-After` is followed (seconds or date, up to 5 min; else 1 s doubling to 60 s), by every request at once. The number of requests sent at once, listings included, drops to the most the server answered at once before refusing, and grows again once it has stopped refusing. These waits do not use up `--retries`: a request fails after 4 × `--retries` refusals (at least 8) |
 
 ## Benchmarks
 
@@ -140,6 +141,8 @@ lasted a moment. It is built around what rorrim does differently:
 * **Mirror map**: the whole job, one pixel per slice of the planned bytes, in
   the order files were found. Finished bytes settle into teal after a brief
   glow, and running ranges show in their stream's color.
+* `server throttling: N at a time` in the title bar while a server that
+  refused requests (HTTP 429/503) is sent fewer at once.
 * The rate in large digits, a progress bar whose end is hatched while the scan
   is still finding files, an ETA with the range the last 5 and 30 seconds
   give, and the expected finish time. The `rorrim` in the corner turns into

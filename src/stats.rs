@@ -38,6 +38,9 @@ pub struct Stats {
     pub lanes: Box<[AtomicU64]>,
     /// Streams allowed to take work; the live view lowers and raises it.
     pub lanes_on: AtomicUsize,
+    /// Requests the server is sent at once while it refuses some (HTTP
+    /// 429/503); 0 when there is no such limit.
+    pub request_cap: AtomicUsize,
     pub paused: AtomicBool,
     resume: tokio::sync::Notify,
     /// When transfers last resumed after a pause, as `Instant` since `epoch`;
@@ -61,6 +64,17 @@ impl Stats {
             lanes: (0..lanes).map(|_| AtomicU64::new(0)).collect(),
             lanes_on: AtomicUsize::new(lanes),
             ..Default::default()
+        }
+    }
+
+    /// Streams that may take work: those the live view leaves on, and no
+    /// more than the requests a throttling server is sent at once (the rest
+    /// would only wait for their turn holding a range).
+    pub fn lanes_open(&self) -> usize {
+        let on = self.lanes_on.load(Relaxed);
+        match self.request_cap.load(Relaxed) {
+            0 => on,
+            cap => on.min(cap),
         }
     }
 

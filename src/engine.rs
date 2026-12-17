@@ -24,7 +24,7 @@ use anyhow::{Context, Result, anyhow};
 use tokio::task::JoinSet;
 
 use crate::backend::local::list_dir;
-use crate::backend::{Backend, is_permanent, join_rel};
+use crate::backend::{Backend, is_permanent, is_throttled, join_rel};
 use crate::compare::{CmpOpts, FileAction, decide_file};
 use crate::entry::{Entry, Kind};
 use crate::filter::Filter;
@@ -284,8 +284,11 @@ impl Ctx {
         let min_eta = 4.0 * self.backend.split_cost();
         // Ranges whose data stopped coming can be taken over whole, the stalled
         // request dropped: else the job waits out the stall, up to the timeout.
+        let calm = |d: Option<Duration>| d.is_none_or(|d| d.as_millis() as u64 >= RESCUE_MS);
         let rescue = self.backend.can_abandon()
-            && self.stats.since_resume().is_none_or(|d| d.as_millis() as u64 >= RESCUE_MS);
+            && calm(self.stats.since_resume())
+            && calm(self.backend.calm())
+            && self.backend.request_cap().is_none();
         let cand = {
             let active = self.active.lock().unwrap();
             let rates: Vec<f64> = active.iter().filter_map(|j| j.chunk.rate()).collect();
@@ -412,6 +415,12 @@ fn file_times(secs: i64) -> FileTimes {
     FileTimes::new().set_accessed(t).set_modified(t)
 }
 
+/// Refusals (HTTP 429/503) one request may get before it fails: generous,
+/// as each one waits as long as the server asks.
+fn throttle_limit(ctx: &Ctx) -> u32 {
+    (4 * ctx.opts.retries).max(8)
+}
+
 fn backoff(attempt: u32) -> Duration {
     Duration::from_millis((500 * attempt as u64).min(10_000))
 }
@@ -510,6 +519,8 @@ impl Engine {
             }
         });
 
+        let governor = tokio::spawn(governor(ctx.clone()));
+
         let mut scan = Scan { queue: VecDeque::from([String::new()]), deletes: Vec::new(), dirs: Vec::new() };
         let mut listing: JoinSet<Listing> = JoinSet::new();
         loop {
@@ -551,6 +562,7 @@ impl Engine {
         drop(tx);
         while workers.join_next().await.is_some() {}
         saver.abort();
+        governor.abort();
 
         if o.dry_run || ctx.abort.load(Relaxed) {
             return Ok(());
@@ -818,10 +830,16 @@ impl Engine {
 }
 
 async fn list_with_retry(ctx: &Ctx, rel: &str) -> Result<Vec<Entry>> {
-    let mut attempt = 0;
+    let (mut attempt, mut refused) = (0, 0);
     loop {
         match ctx.backend.list(rel).await {
             Ok(v) => return Ok(v),
+            Err(e) if is_throttled(&e) && refused < throttle_limit(ctx) => {
+                // The backend waits as long as the server asked before the next try.
+                refused += 1;
+                ctx.stats.retries.fetch_add(1, Relaxed);
+                ctx.console.emit(Ev::Retry, 2, format!("listing `{rel}': {e:#}"));
+            }
             Err(e) if !is_permanent(&e) && attempt < ctx.opts.retries => {
                 attempt += 1;
                 ctx.stats.retries.fetch_add(1, Relaxed);
@@ -829,6 +847,84 @@ async fn list_with_retry(ctx: &Ctx, rel: &str) -> Result<Vec<Entry>> {
                 tokio::time::sleep(backoff(attempt)).await;
             }
             Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Adapts how many requests go out at once to a server that refuses some
+/// (HTTP 429/503); listings count too. At each wave of refusals the cap drops
+/// to the most the server answered at once just before: its own limit, when
+/// it has one. A server that refuses many requests while answering as many as
+/// the cap limits something else (a request rate): the cap then drops by a
+/// quarter; a few such refusals are a race at its limit, and only wait. After
+/// a calm spell the cap grows by a quarter at a time, and goes once past
+/// --parallel; the calm needed doubles each time growing gets refused, so a
+/// server with a fixed limit is rarely probed.
+async fn governor(ctx: Arc<Ctx>) {
+    /// Refusals within this of a cut answer requests sent before it: one wave.
+    const WAVE: Duration = Duration::from_secs(2);
+    /// Calm needed before growing (doubles up to MAX_CALM), and the pace of growth.
+    const CALM: Duration = Duration::from_secs(20);
+    const MAX_CALM: Duration = Duration::from_secs(300);
+    const STEP: Duration = Duration::from_secs(5);
+    if !matches!(ctx.backend, Backend::Http(_)) {
+        return;
+    }
+    let max = ctx.opts.parallel;
+    let (mut seen, mut calm) = (0u64, CALM);
+    // Per tick over the last WAVE: the most requests answered at once, and
+    // the refusals so far.
+    let mut ticks: VecDeque<(usize, u64)> = VecDeque::new();
+    let (mut last_refusal, mut last_cut, mut last_grow): (Option<Instant>, Option<Instant>, Option<Instant>) = (None, None, None);
+    let mut iv = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        iv.tick().await;
+        let now = Instant::now();
+        // Without a cap, listings come on top of the --parallel streams.
+        let capped = ctx.backend.request_cap();
+        let cap = capped.unwrap_or(usize::MAX);
+        let since = |t: Option<Instant>, d: Duration| t.is_none_or(|t| now - t >= d);
+        let events = ctx.backend.throttle_events();
+        ticks.push_back((ctx.backend.take_serving_peak(), ctx.backend.refusals()));
+        if ticks.len() > 9 {
+            ticks.pop_front();
+        }
+        if events != seen {
+            seen = events;
+            last_refusal = Some(now);
+            if since(last_cut, WAVE) {
+                let load = ticks.iter().map(|t| t.0).max().unwrap_or(0);
+                let refused = ticks.back().map_or(0, |t| t.1) - ticks.front().map_or(0, |t| t.1);
+                let n = if (1..cap).contains(&load) {
+                    load.min(max)
+                } else if refused as usize * 4 > cap.min(max) {
+                    let c = cap.min(max);
+                    c - (c / 4).max(1)
+                } else {
+                    cap
+                }
+                .max(1);
+                if n < cap {
+                    // Refused soon after growing: that size is too much, probe less often.
+                    if !since(last_grow, calm + STEP) {
+                        calm = (calm * 2).min(MAX_CALM);
+                    }
+                    ctx.backend.set_request_cap(Some(n));
+                    ctx.stats.request_cap.store(n, Relaxed);
+                    last_cut = Some(now);
+                    ctx.warn(format!("the server is refusing requests (HTTP 429/503): {n} at a time"));
+                }
+            }
+        } else if capped.is_some() && last_refusal.is_some_and(|t| now - t >= calm) && since(last_grow, STEP) && since(last_cut, STEP) {
+            let n = (cap + (cap / 4).max(1)).min(max + 1);
+            let lifted = n > max;
+            ctx.backend.set_request_cap((!lifted).then_some(n));
+            ctx.stats.request_cap.store(if lifted { 0 } else { n }, Relaxed);
+            last_grow = Some(now);
+            if lifted {
+                calm = CALM;
+                ctx.info(1, format!("the server accepts requests again: back to {max} at a time"));
+            }
         }
     }
 }
@@ -842,8 +938,8 @@ async fn worker(ctx: Arc<Ctx>, rx: async_channel::Receiver<Job>, lane: usize) {
             ctx.stats.wait_unpaused().await;
             continue;
         }
-        if lane >= ctx.stats.lanes_on.load(Relaxed) {
-            // Parked from the live view: wait to be let back in, or for the end.
+        if lane >= ctx.stats.lanes_open() {
+            // Parked (live view, or a throttling server): wait to be let back in, or for the end.
             if rx.is_closed() && rx.is_empty() && ctx.jobs.load(Acquire) == 0 {
                 return;
             }
@@ -914,7 +1010,7 @@ async fn transfer(ctx: &Arc<Ctx>, job: &Job, lane: usize) -> Result<()> {
     ctx.active.lock().unwrap().push(job.clone());
     ctx.wake.notify_waiters();
     let mut sink = Sink::new(f, job.chunk.clone(), ctx.stats.clone(), lane);
-    let mut attempt = 0;
+    let (mut attempt, mut refused) = (0, 0);
     loop {
         if sink.pos() >= sink.end() {
             // Taken over by another stream while waiting to retry.
@@ -941,13 +1037,19 @@ async fn transfer(ctx: &Arc<Ctx>, job: &Job, lane: usize) -> Result<()> {
                 Err(anyhow!("premature end of data at offset {} (expected {end})", sink.pos()))
             }
         });
+        if sink.pos() > before {
+            (attempt, refused) = (0, 0);
+        }
         match r {
             Ok(()) => break,
             Err(_) if sink.pos() >= sink.end() => break,
+            Err(e) if is_throttled(&e) && refused < throttle_limit(ctx) => {
+                // The backend waits as long as the server asked before the next try.
+                refused += 1;
+                ctx.stats.retries.fetch_add(1, Relaxed);
+                ctx.console.emit(Ev::Retry, 2, format!("{}: {e:#}", job.file.rel));
+            }
             Err(e) if !is_permanent(&e) => {
-                if sink.pos() > before {
-                    attempt = 0;
-                }
                 attempt += 1;
                 if attempt > ctx.opts.retries {
                     let _ = sink.finish().await;

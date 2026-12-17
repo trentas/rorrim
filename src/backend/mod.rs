@@ -34,6 +34,23 @@ pub fn is_permanent(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<Permanent>())
 }
 
+/// The server asked to slow down (HTTP 429 or 503). Retried without using
+/// up --retries: the backend holds requests back as long as it was asked.
+#[derive(Debug)]
+pub struct Throttled(pub String);
+
+impl fmt::Display for Throttled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Throttled {}
+
+pub fn is_throttled(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Throttled>())
+}
+
 #[derive(Debug, Clone)]
 pub struct BackendOpts {
     pub parallel: usize,
@@ -99,6 +116,53 @@ impl Backend {
     /// transfer or SFTP handle would leave its session out of step.
     pub fn can_abandon(&self) -> bool {
         matches!(self, Backend::Http(_))
+    }
+
+    /// Requests sent at once, when limited because the server refused some.
+    pub fn request_cap(&self) -> Option<usize> {
+        match self {
+            Backend::Http(b) => b.request_cap(),
+            _ => None,
+        }
+    }
+
+    pub fn set_request_cap(&self, cap: Option<usize>) {
+        if let Backend::Http(b) = self {
+            b.set_request_cap(cap);
+        }
+    }
+
+    /// How many times the server started refusing requests (HTTP 429/503).
+    pub fn throttle_events(&self) -> u64 {
+        match self {
+            Backend::Http(b) => b.throttle_events(),
+            _ => 0,
+        }
+    }
+
+    /// Requests the server refused (HTTP 429/503), counting each one.
+    pub fn refusals(&self) -> u64 {
+        match self {
+            Backend::Http(b) => b.refusals(),
+            _ => 0,
+        }
+    }
+
+    /// The most requests the server answered at once since the last call.
+    pub fn take_serving_peak(&self) -> usize {
+        match self {
+            Backend::Http(b) => b.take_serving_peak(),
+            _ => 0,
+        }
+    }
+
+    /// How long requests have run freely since the server last held them
+    /// back (zero while it does); None if it never did.
+    pub fn calm(&self) -> Option<std::time::Duration> {
+        match self {
+            Backend::Http(b) => b.calm(),
+            _ => None,
+        }
     }
 
     /// Rough seconds lost when a range is split off (new request, connection,

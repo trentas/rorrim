@@ -85,6 +85,10 @@ pub struct Model {
     pub scan_done: bool,
     pub paused: bool,
     pub lanes_on: usize,
+    /// Streams taking work: lanes_on, or fewer while the server throttles.
+    pub lanes_open: usize,
+    /// Requests the server is sent at once, when it refuses some (else None).
+    pub throttled: Option<usize>,
 
     samples: VecDeque<(Instant, u64)>,
     /// Bytes/s over the last second, five seconds and thirty seconds.
@@ -143,6 +147,8 @@ impl Model {
             scan_done: false,
             paused: false,
             lanes_on: lanes,
+            lanes_open: lanes,
+            throttled: None,
             samples: VecDeque::new(),
             rate: 0.0,
             rate_short: 0.0,
@@ -192,6 +198,8 @@ impl Model {
         self.scan_done = st.scan_done.load(Relaxed);
         self.paused = st.paused.load(Relaxed);
         self.lanes_on = st.lanes_on.load(Relaxed);
+        self.lanes_open = st.lanes_open();
+        self.throttled = Some(st.request_cap.load(Relaxed)).filter(|&c| c > 0);
 
         self.samples.push_back((now, self.done));
         while self.samples.len() > 2 && now.duration_since(self.samples[0].0) > Duration::from_secs(31) {
@@ -312,7 +320,7 @@ impl Model {
             col.push(match s {
                 _ if d > 0 => LaneCell::Rate(r as f32),
                 _ if self.paused => LaneCell::Paused,
-                None if i >= self.lanes_on => LaneCell::Off,
+                None if i >= self.lanes_open => LaneCell::Off,
                 None => LaneCell::Idle,
                 Some(None) => LaneCell::Warm,
                 Some(Some(0.0)) => LaneCell::Stall,
