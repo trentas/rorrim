@@ -238,8 +238,9 @@ async fn run(cli: Cli, patterns: Vec<PatternSpec>) -> Result<ExitCode> {
         bail!("--parallel must be at least 1");
     }
     let min_chunk = stats::parse_size(&cli.min_chunk).context("bad --min-chunk")?;
+    // HTTP bounds index and HEAD requests together (to `parallel`), so
+    // listings need no lower limit of their own.
     let scan_parallel = cli.scan_parallel.unwrap_or(match loc.scheme {
-        Scheme::Http => 4,
         Scheme::Ftp | Scheme::Ftpes | Scheme::Ftps => parallel + 1,
         _ => parallel.max(16),
     });

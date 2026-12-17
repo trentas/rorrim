@@ -28,6 +28,9 @@ pub struct HttpBackend {
     pass: Option<String>,
     ranges: AtomicBool,
     parallel: usize,
+    /// Index and HEAD requests in flight, across all listings: the scan lists
+    /// many directories at once, and each may need a HEAD per file.
+    meta: tokio::sync::Semaphore,
 }
 
 fn http_err(status: StatusCode, what: &str) -> anyhow::Error {
@@ -56,6 +59,7 @@ impl HttpBackend {
             pass: loc.pass.clone(),
             ranges: AtomicBool::new(true),
             parallel: o.parallel.max(4),
+            meta: tokio::sync::Semaphore::new(o.parallel.max(4)),
         })
     }
 
@@ -91,12 +95,15 @@ impl HttpBackend {
 
     pub async fn list(&self, rel: &str) -> Result<Vec<Entry>> {
         let url = self.url(rel, true);
-        let resp = self.req(Method::GET, url.clone()).send().await?;
-        if !resp.status().is_success() {
-            return Err(http_err(resp.status(), url.as_str()));
-        }
-        let final_url = resp.url().clone();
-        let body = resp.text().await?;
+        let (final_url, body) = {
+            // Released before the HEADs below, which take their own.
+            let _turn = self.meta.acquire().await?;
+            let resp = self.req(Method::GET, url.clone()).send().await?;
+            if !resp.status().is_success() {
+                return Err(http_err(resp.status(), url.as_str()));
+            }
+            (resp.url().clone(), resp.text().await?)
+        };
         let names = parse_index(&body, &final_url);
         let entries = stream::iter(names)
             .map(|(name, is_dir, row)| async move {
@@ -123,6 +130,7 @@ impl HttpBackend {
     }
 
     async fn head(&self, url: Url) -> Result<(Option<u64>, Option<i64>)> {
+        let _turn = self.meta.acquire().await?;
         let r = self.req(Method::HEAD, url.clone()).send().await?;
         let hdr = |r: &reqwest::Response, h| r.headers().get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
         let mtime = |r: &reqwest::Response| {
