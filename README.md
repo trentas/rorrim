@@ -5,6 +5,8 @@
 
 `mirror` spelled backwards. An absurdly fast re-implementation of lftp's
 `mirror -c` in Rust, for SFTP, FTP/FTPS, HTTP(S) and local sources.
+Install it with `brew install trentas/tap/rorrim` on macOS or Linux, or see
+[Install](#install).
 
 ```sh
 rorrim -c sftp://user@seedbox/home/user/done .      # = lftp's  mirror -c .
@@ -23,16 +25,41 @@ throughput.
 
 ## Install
 
-rorrim runs on Linux and macOS (it relies on Unix file APIs, so Windows is not
-supported). With [Homebrew](https://brew.sh), on either:
+rorrim runs on macOS and Linux. It relies on Unix file APIs, so Windows is not
+supported.
+
+### Homebrew (macOS and Linux)
 
 ```sh
 brew install trentas/tap/rorrim
+brew upgrade rorrim               # later, to get a new release
 ```
 
-Each [release](https://github.com/trentas/rorrim/releases) also has archives
-for macOS (Apple silicon, Intel) and Linux (x86_64, arm64). To build from
-source instead, with Rust 1.88 or newer:
+The cask lives in [trentas/homebrew-tap](https://github.com/trentas/homebrew-tap)
+and installs the prebuilt binary of the latest release, so no Rust toolchain is
+needed. It is updated with every release.
+
+### Prebuilt binaries
+
+Each [release](https://github.com/trentas/rorrim/releases) has archives for
+macOS (Apple silicon and Intel) and Linux (x86_64 and arm64), with a
+`SHA256SUMS` file. The Linux binaries need glibc 2.30 or newer: Ubuntu 20.04,
+Debian 11, RHEL 9 and later. To fetch the latest one on Linux:
+
+```sh
+v=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/trentas/rorrim/releases/latest); v=${v##*/v}
+arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+curl -fsSL "https://github.com/trentas/rorrim/releases/download/v$v/rorrim-$v-linux-$arch.tar.gz" | tar xz rorrim
+sudo install rorrim /usr/local/bin/
+```
+
+On macOS, use `darwin` instead of `linux`. The binaries are not signed, so one
+downloaded with a browser needs `xattr -d com.apple.quarantine rorrim` before it
+runs. Homebrew does that for you.
+
+### From source
+
+With Rust 1.88 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/trentas/rorrim
