@@ -14,14 +14,15 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::future::join_all;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{BackendOpts, permanent};
 use crate::entry::{Entry, Kind};
 use crate::location::Location;
 use crate::sink::Sink;
+use crate::stats::{Console, Ev};
 
 const FXP_INIT: u8 = 1;
 const FXP_VERSION: u8 = 2;
@@ -213,10 +214,21 @@ impl SftpConn {
             cmd.arg("-oBatchMode=yes");
         }
         cmd.arg("-s").arg("--").arg(&cfg.host).arg("sftp");
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child = cmd.spawn().with_context(|| format!("cannot run `{}'", cfg.program))?;
-        let mut stdin = child.stdin.take().unwrap();
-        let mut rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
+        let stderr = SshStderr::start(child.stderr.take().unwrap());
+        let stdin = child.stdin.take().unwrap();
+        let rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
+        match Self::handshake(cfg, child, stdin, rd).await {
+            Ok(conn) => {
+                stderr.connected();
+                Ok(conn)
+            }
+            Err(e) => Err(stderr.explain(e).await),
+        }
+    }
+
+    async fn handshake(cfg: &SshCfg, child: Child, mut stdin: ChildStdin, mut rd: BufReader<ChildStdout>) -> Result<SftpConn> {
 
         stdin.write_all(&[0, 0, 0, 5, FXP_INIT, 0, 0, 0, 3]).await?;
         stdin.flush().await?;
@@ -456,6 +468,63 @@ impl SftpConn {
     }
 }
 
+/// ssh's own messages. Held back during the handshake, where they explain a
+/// failure; afterwards passed to the console, so they never scribble over the
+/// live view.
+struct SshStderr {
+    state: Arc<Mutex<(bool, Vec<String>)>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SshStderr {
+    fn start(err: ChildStderr) -> SshStderr {
+        let state = Arc::new(Mutex::new((false, Vec::new())));
+        let st = state.clone();
+        let task = tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let line = line.trim_end().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                let mut g = st.lock().unwrap();
+                if g.0 {
+                    drop(g);
+                    say(&line);
+                } else {
+                    g.1.push(line);
+                }
+            }
+        });
+        SshStderr { state, task }
+    }
+
+    fn connected(&self) {
+        let held = {
+            let mut g = self.state.lock().unwrap();
+            g.0 = true;
+            std::mem::take(&mut g.1)
+        };
+        for line in held {
+            say(&line);
+        }
+    }
+
+    async fn explain(self, e: anyhow::Error) -> anyhow::Error {
+        // ssh prints why it gave up, then exits: let it finish.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.task).await;
+        let lines = std::mem::take(&mut self.state.lock().unwrap().1);
+        if lines.is_empty() { e } else { anyhow!("{e:#}: {}", lines.join("; ")) }
+    }
+}
+
+fn say(line: &str) {
+    match Console::global() {
+        Some(c) => c.emit(Ev::Warn, 0, format!("ssh: {line}")),
+        None => eprintln!("{line}"),
+    }
+}
+
 enum Resolved {
     Target(String),
     Followed(Kind, Attrs),
@@ -617,9 +686,10 @@ impl SftpBackend {
                     // Stop growing: keep what we have.
                     let have = conns.lock().unwrap().len().max(1);
                     max.store(have, Relaxed);
-                    if verbose > 0 {
-                        eprintln!("rorrim: extra ssh connection failed ({e:#}); continuing with {have}");
-                    }
+                    if verbose > 0
+                        && let Some(c) = Console::global() {
+                            c.emit(Ev::Warn, 1, format!("extra ssh connection failed ({e:#}); continuing with {have}"));
+                        }
                 }
             }
             spawning.fetch_sub(1, Relaxed);

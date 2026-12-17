@@ -58,7 +58,7 @@ Read from `MirrorJob.cc`, `FileSet.cc` and `pgetJob.cc` (lftp 4.9):
 | | lftp | rorrim |
 |---|---|---|
 | Parallelism | `-P 1`, one file per connection | 32 streams for sftp/http, 16 for ftp, 8 local |
-| Large files | `--use-pget-n`, fixed split decided up front | **work stealing**: an idle stream takes over part of the range with the longest time left (rate measured per range), until the end of the job. The cut is proportional to speed, so both sides finish together: a stalled stream gives up almost all of its range. It does not split when the rest would finish sooner than a new connection could start |
+| Large files | `--use-pget-n`, fixed split decided up front | **work stealing**: an idle stream takes over part of the range with the longest time left (rate measured per range), until the end of the job. The cut is proportional to speed, so both sides finish together: a stalled stream gives up almost all of its range. It does not split when the rest would finish sooner than a new connection could start. |
 | SFTP reads | 32 KiB × 16 in flight per file | server max (255 KiB on OpenSSH via `limits@openssh.com`) × 16, requests multiplexed by id |
 | SFTP connections | one per transfer | up to 8 ssh sessions shared by every stream, opened on demand. Streams move to a less loaded session as soon as one appears |
 | Directory scan | sequential per job | many listings in flight, local and remote listed together. HTTP: sizes and dates from the index when exact (nginx), `HEAD` only otherwise |
@@ -113,6 +113,7 @@ Same names as lftp's `mirror` where they exist:
     --dry-run           print the plan (= --just-print) -v/-vv/-vvv            more detail
 -u USER[,PASS]          login                           -k, --insecure         accept any TLS certificate
 -o, --ssh-opt OPT       extra ssh -o option             --ssh-program PROG     ssh binary
+-q, --quiet             no progress output              --no-tui               status line, not the live view
 ```
 
 URLs: `sftp://`, `ftp://`, `ftpes://` (AUTH TLS), `ftps://` (implicit TLS,
@@ -121,6 +122,42 @@ port 990), `http://`, `https://`, `file://` or a plain path. Paths are absolute;
 the URL, `-u user,pass` or `RORRIM_PASSWORD`. For SFTP, rorrim runs your `ssh`,
 so keys, agent, `~/.ssh/config` and ProxyJump work. A password is handed to ssh
 through `SSH_ASKPASS`, so no tty is needed.
+
+## Live view
+
+On a terminal, rorrim shows a full-screen live view (on stderr) once a run has
+lasted a moment. It is built around what rorrim does differently:
+
+* **In flight**: one bar per file, each part painted in the color of the
+  stream fetching it, with a bright head where that stream is writing. When an
+  idle stream steals part of a range, a flash marks the cut and a new head
+  appears there. Parts that were already on disk (`-c`) have their own shade.
+* **Streams**: a heat map with one row per stream and time flowing right.
+  Brighter means faster; red is a stream that got nothing for over a second,
+  gray-blue one waiting for its first bytes, amber a pause.
+* **Mirror map**: the whole job, one pixel per slice of the planned bytes, in
+  the order files were found. Finished bytes settle into teal after a brief
+  glow, and running ranges show in their stream's color.
+* The rate in large digits, a progress bar whose end is hatched while the scan
+  is still finding files, an ETA with the range the last 5 and 30 seconds
+  give, and the expected finish time. The `rorrim` in the corner turns into
+  `mirror` as the job completes.
+
+| Key | |
+|---|---|
+| `space` | pause or resume every transfer |
+| `+` `-` | more or fewer streams (1 to `-P`), while it runs |
+| `q` `q` | quit; resume files are written, `rorrim -c` resumes |
+| `ctrl-c` | quit at once (resume files written too) |
+| `ctrl-z` | suspend |
+| `?` | help |
+
+Messages (errors, warnings, `-v` output) are collected while the view is up
+and printed when it closes, followed by the usual summary and a sparkline of
+the run's throughput. `--no-tui` gives the one-line status instead, and
+nothing changes when stderr is not a terminal. The view draws from its own
+thread at about 12 frames per second. In my tests it used about 1% of one CPU
+core and made no measurable difference to transfer time.
 
 ## Differences from lftp
 

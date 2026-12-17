@@ -16,11 +16,13 @@ globset = "0.4"
 httpdate = "1"
 libc = "0.2"
 percent-encoding = "2"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "fs", "time", "signal", "sync"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+unicode-width = "0.2"
 url = "2"
 webpki-roots = "1"
 

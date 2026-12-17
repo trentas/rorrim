@@ -30,7 +30,7 @@ use crate::entry::{Entry, Kind};
 use crate::filter::Filter;
 use crate::pget;
 use crate::sink::{Chunk, Sink, UNKNOWN_END};
-use crate::stats::{Console, Stats, human};
+use crate::stats::{Console, Ev, Finished, Stats, human};
 
 pub struct Opts {
     pub cmp: CmpOpts,
@@ -77,6 +77,9 @@ struct FileState {
     rel: String,
     local: PathBuf,
     size: Option<u64>,
+    /// This file's place in the job's planned bytes: `[gofs, gofs + glen)`.
+    gofs: u64,
+    glen: u64,
     mtime: Option<i64>,
     prec: i64,
     /// Exact mtime learned during the transfer (FTP MDTM), if consistent with the listing.
@@ -146,6 +149,28 @@ fn status_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// A byte range of a file in flight, as the live view sees it.
+#[derive(Clone, Debug)]
+pub struct ChunkView {
+    pub start: u64,
+    pub recv: u64,
+    pub end: u64,
+    pub lane: Option<usize>,
+    pub running: bool,
+    pub done: bool,
+    pub rate: Option<f64>,
+}
+
+/// A file with at least one range being transferred.
+#[derive(Clone, Debug)]
+pub struct FileView {
+    pub rel: String,
+    pub size: Option<u64>,
+    /// Where the file's planned bytes start in the job's total.
+    pub gofs: u64,
+    pub chunks: Vec<ChunkView>,
+}
+
 #[derive(Clone)]
 struct Job {
     file: Arc<FileState>,
@@ -170,19 +195,24 @@ struct Ctx {
 impl Ctx {
     fn error(&self, msg: impl std::fmt::Display) {
         let n = self.stats.errors.fetch_add(1, Relaxed) + 1;
-        self.console.log(format!("rorrim: {msg}"));
+        self.console.emit(Ev::Error, 0, msg);
         if self.opts.max_errors > 0 && n >= self.opts.max_errors && !self.abort.swap(true, AcqRel) {
-            self.console.log("rorrim: too many errors, stopping");
+            self.console.emit(Ev::Error, 0, "too many errors, stopping");
         }
     }
 
     fn warn(&self, msg: impl std::fmt::Display) {
-        self.console.log(format!("rorrim: {msg}"));
+        self.console.emit(Ev::Warn, 0, msg);
     }
 
     fn info(&self, level: u8, msg: impl std::fmt::Display) {
-        if self.console.verbose >= level {
-            self.console.log(msg);
+        self.console.emit(Ev::Info, level, msg);
+    }
+
+    /// Tells the live view where a finished file sits in the job.
+    fn report_finished(&self, file: &FileState, ok: bool) {
+        if self.console.is_live() {
+            self.stats.finished.lock().unwrap().push(Finished { gofs: file.gofs, glen: file.glen, ok, rel: file.rel.clone() });
         }
     }
 
@@ -297,9 +327,11 @@ impl Ctx {
         if first {
             self.segmented.lock().unwrap().push(cand.file.clone());
         }
-        if self.console.verbose >= 3 {
-            let rate = cand.chunk.rate().map_or("?".into(), |r| format!("{}/s", human(r as u64)));
-            self.info(3, format!("Splitting `{}' at {mid} ({} left, victim at {rate})", cand.file.rel, human(end - mid)));
+        self.stats.splits.fetch_add(1, Relaxed);
+        if self.console.wants(3) {
+            let victim = cand.chunk.rate().map(|r| format!(", victim at {}/s", human(r as u64))).unwrap_or_default();
+            let msg = format!("Splitting `{}' at {} ({} left{victim})", cand.file.rel, human(mid), human(end - mid));
+            self.console.emit(Ev::Split, 3, msg);
         }
         Steal::Got(Job { file: cand.file, chunk: nc })
     }
@@ -360,6 +392,36 @@ impl Engine {
         self.ctx.backend.describe()
     }
 
+    /// The files being transferred right now, with every range of each.
+    pub fn snapshot(&self) -> Vec<FileView> {
+        let active: Vec<Job> = self.ctx.active.lock().unwrap().clone();
+        let running: HashSet<*const Chunk> = active.iter().map(|j| Arc::as_ptr(&j.chunk)).collect();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for j in &active {
+            if !seen.insert(Arc::as_ptr(&j.file)) {
+                continue;
+            }
+            let chunks = j.file.chunks.lock().unwrap();
+            let chunks = chunks
+                .list
+                .iter()
+                .map(|k| ChunkView {
+                    start: k.start,
+                    recv: k.recv.load(Acquire),
+                    end: k.end.load(Acquire),
+                    lane: k.lane(),
+                    running: running.contains(&Arc::as_ptr(k)),
+                    done: k.done.load(Acquire),
+                    rate: k.rate(),
+                })
+                .collect();
+            let f = &j.file;
+            out.push(FileView { rel: f.rel.clone(), size: f.size, gofs: f.gofs, chunks });
+        }
+        out
+    }
+
     /// Flushes resume information for split files (call on Ctrl-C).
     pub fn save_all_status(&self) {
         self.ctx.save_all_status();
@@ -380,8 +442,8 @@ impl Engine {
         let (tx, rx) = async_channel::unbounded::<Job>();
         let mut workers = JoinSet::new();
         if !o.dry_run {
-            for _ in 0..o.parallel {
-                workers.spawn(worker(ctx.clone(), rx.clone()));
+            for lane in 0..o.parallel {
+                workers.spawn(worker(ctx.clone(), rx.clone(), lane));
             }
         }
         drop(rx);
@@ -664,7 +726,7 @@ impl Engine {
             ranges.push((at, at));
         }
         let planned: u64 = ranges.iter().filter(|r| r.1 != UNKNOWN_END).map(|r| r.1 - r.0).sum();
-        st.bytes_planned.fetch_add(planned, Relaxed);
+        let gofs = st.bytes_planned.fetch_add(planned, Relaxed);
         st.files_queued.fetch_add(1, Relaxed);
         let sz = size.map(human).unwrap_or_else(|| "?".into());
         if o.dry_run {
@@ -679,6 +741,8 @@ impl Engine {
             rel: srel,
             local: lpath,
             size,
+            gofs,
+            glen: planned,
             mtime: s.mtime,
             prec: s.prec,
             exact_mtime: Mutex::new(None),
@@ -707,7 +771,8 @@ async fn list_with_retry(ctx: &Ctx, rel: &str) -> Result<Vec<Entry>> {
             Ok(v) => return Ok(v),
             Err(e) if !is_permanent(&e) && attempt < ctx.opts.retries => {
                 attempt += 1;
-                ctx.info(1, format!("listing `{rel}': {e:#}; retrying"));
+                ctx.stats.retries.fetch_add(1, Relaxed);
+                ctx.console.emit(Ev::Retry, 1, format!("listing `{rel}': {e:#}; retrying"));
                 tokio::time::sleep(backoff(attempt)).await;
             }
             Err(e) => return Err(e),
@@ -715,10 +780,22 @@ async fn list_with_retry(ctx: &Ctx, rel: &str) -> Result<Vec<Entry>> {
     }
 }
 
-async fn worker(ctx: Arc<Ctx>, rx: async_channel::Receiver<Job>) {
+async fn worker(ctx: Arc<Ctx>, rx: async_channel::Receiver<Job>, lane: usize) {
     loop {
         if ctx.abort.load(Relaxed) {
             return;
+        }
+        if ctx.stats.paused.load(Relaxed) {
+            ctx.stats.wait_unpaused().await;
+            continue;
+        }
+        if lane >= ctx.stats.lanes_on.load(Relaxed) {
+            // Parked from the live view: wait to be let back in, or for the end.
+            if rx.is_closed() && rx.is_empty() && ctx.jobs.load(Acquire) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
         }
         // Register for wake-ups before looking, so a range that starts meanwhile is not missed.
         let woken = ctx.wake.notified();
@@ -747,13 +824,14 @@ async fn worker(ctx: Arc<Ctx>, rx: async_channel::Receiver<Job>) {
                 }
             },
         };
-        run_job(&ctx, job).await;
+        run_job(&ctx, job, lane).await;
     }
 }
 
-async fn run_job(ctx: &Arc<Ctx>, job: Job) {
+async fn run_job(ctx: &Arc<Ctx>, job: Job, lane: usize) {
     ctx.stats.streams.fetch_add(1, Relaxed);
-    let res = transfer(ctx, &job).await;
+    job.chunk.set_lane(lane);
+    let res = transfer(ctx, &job, lane).await;
     ctx.stats.streams.fetch_sub(1, Relaxed);
     ctx.active.lock().unwrap().retain(|j| !Arc::ptr_eq(&j.chunk, &job.chunk));
     let last = {
@@ -774,7 +852,7 @@ async fn run_job(ctx: &Arc<Ctx>, job: Job) {
     ctx.jobs.fetch_sub(1, AcqRel);
 }
 
-async fn transfer(ctx: &Arc<Ctx>, job: &Job) -> Result<()> {
+async fn transfer(ctx: &Arc<Ctx>, job: &Job, lane: usize) -> Result<()> {
     let f = job.file.open().await.with_context(|| format!("cannot open {}", job.file.local.display()))?;
     if job.chunk.recv.load(Acquire) >= job.chunk.end.load(Acquire) {
         return Ok(());
@@ -782,7 +860,7 @@ async fn transfer(ctx: &Arc<Ctx>, job: &Job) -> Result<()> {
     // Only now may others split this range (the file exists, any stale status is gone).
     ctx.active.lock().unwrap().push(job.clone());
     ctx.wake.notify_waiters();
-    let mut sink = Sink::new(f, job.chunk.clone(), ctx.stats.clone());
+    let mut sink = Sink::new(f, job.chunk.clone(), ctx.stats.clone(), lane);
     let mut attempt = 0;
     loop {
         let before = sink.pos();
@@ -812,7 +890,8 @@ async fn transfer(ctx: &Arc<Ctx>, job: &Job) -> Result<()> {
                     let _ = sink.finish().await;
                     return Err(e);
                 }
-                ctx.info(1, format!("{}: {e:#}; retrying at {}", job.file.rel, sink.pos()));
+                ctx.stats.retries.fetch_add(1, Relaxed);
+                ctx.console.emit(Ev::Retry, 1, format!("{}: {e:#}; retrying at {}", job.file.rel, sink.pos()));
                 tokio::time::sleep(backoff(attempt)).await;
             }
             Err(e) => {
@@ -840,9 +919,13 @@ async fn finalize(ctx: &Arc<Ctx>, file: &Arc<FileState>) {
         ctx.segmented.lock().unwrap().retain(|x| !Arc::ptr_eq(x, file));
     }
     if failed {
+        ctx.report_finished(file, false);
         return;
     }
-    let Some(f) = f else { return };
+    let Some(f) = f else {
+        ctx.report_finished(file, false);
+        return;
+    };
     let mtime = file.exact_mtime.lock().unwrap().or(file.mtime);
     let mode = ctx.wanted_mode(file.mode);
     let status = (segmented || file.had_status).then(|| file.status_path());
@@ -863,10 +946,18 @@ async fn finalize(ctx: &Arc<Ctx>, file: &Arc<FileState>) {
     })
     .await;
     match r {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => ctx.error(format!("{}: {e}", file.rel)),
-        Err(e) => ctx.error(format!("{}: {e}", file.rel)),
+        Ok(Ok(())) => ctx.report_finished(file, true),
+        Ok(Err(e)) => {
+            ctx.report_finished(file, false);
+            ctx.error(format!("{}: {e}", file.rel));
+        }
+        Err(e) => {
+            ctx.report_finished(file, false);
+            ctx.error(format!("{}: {e}", file.rel));
+        }
     }
     ctx.stats.files_done.fetch_add(1, Relaxed);
-    ctx.info(1, format!("Transferred `{}' ({})", file.rel, file.size.map(human).unwrap_or_default()));
+    if ctx.console.wants(1) {
+        ctx.console.emit(Ev::Done, 1, format!("Transferred `{}' ({})", file.rel, file.size.map(human).unwrap_or_default()));
+    }
 }

@@ -1,9 +1,10 @@
 //! Counters, console output and the live status line.
 
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::io::{IsTerminal, Write};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -30,7 +31,82 @@ pub struct Stats {
     pub bytes_done: AtomicU64,
     pub streams: AtomicU64,
     pub errors: AtomicU64,
+    pub retries: AtomicU64,
+    pub splits: AtomicU64,
     pub scan_done: AtomicBool,
+    /// Bytes received by each transfer stream ("lane").
+    pub lanes: Box<[AtomicU64]>,
+    /// Streams allowed to take work; the live view lowers and raises it.
+    pub lanes_on: AtomicUsize,
+    pub paused: AtomicBool,
+    resume: tokio::sync::Notify,
+    /// Files finished since the live view last looked (only while it runs).
+    pub finished: Mutex<Vec<Finished>>,
+}
+
+/// A finished file, placed in the job: its bytes are `[gofs, gofs + glen)` of the planned total.
+pub struct Finished {
+    pub gofs: u64,
+    pub glen: u64,
+    pub ok: bool,
+    pub rel: String,
+}
+
+impl Stats {
+    pub fn new(lanes: usize) -> Stats {
+        Stats {
+            lanes: (0..lanes).map(|_| AtomicU64::new(0)).collect(),
+            lanes_on: AtomicUsize::new(lanes),
+            ..Default::default()
+        }
+    }
+
+    pub fn set_paused(&self, on: bool) {
+        self.paused.store(on, Release);
+        if !on {
+            self.resume.notify_waiters();
+        }
+    }
+
+    pub async fn wait_unpaused(&self) {
+        loop {
+            let resumed = self.resume.notified();
+            tokio::pin!(resumed);
+            resumed.as_mut().enable();
+            if !self.paused.load(Acquire) {
+                return;
+            }
+            resumed.await;
+        }
+    }
+}
+
+/// What a message is about; the live view gives each kind its own mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ev {
+    Error,
+    Warn,
+    Info,
+    Retry,
+    Split,
+    Done,
+}
+
+pub struct Event {
+    pub at: Instant,
+    pub kind: Ev,
+    pub text: String,
+}
+
+/// Messages kept for the live view between two frames.
+const EVENTS_PENDING: usize = 2048;
+/// Messages kept to print once the live view is gone.
+const HELD_MAX: usize = 100_000;
+
+#[derive(Default)]
+struct Held {
+    lines: Vec<String>,
+    dropped: u64,
 }
 
 pub struct Console {
@@ -39,7 +115,13 @@ pub struct Console {
     pub verbose: u8,
     status_shown: AtomicBool,
     lock: Mutex<()>,
+    /// The live view owns the terminal: messages are collected instead of printed.
+    live: AtomicBool,
+    events: Mutex<VecDeque<Event>>,
+    held: Mutex<Held>,
 }
+
+static GLOBAL: OnceLock<Arc<Console>> = OnceLock::new();
 
 impl Console {
     pub fn new(quiet: bool, verbose: u8) -> Console {
@@ -49,11 +131,88 @@ impl Console {
             verbose,
             status_shown: AtomicBool::new(false),
             lock: Mutex::new(()),
+            live: AtomicBool::new(false),
+            events: Mutex::new(VecDeque::new()),
+            held: Mutex::new(Held::default()),
         }
+    }
+
+    /// Makes this console reachable from code that has no handle on it (ssh's stderr).
+    pub fn install(self: &Arc<Self>) {
+        let _ = GLOBAL.set(self.clone());
+    }
+
+    pub fn global() -> Option<&'static Console> {
+        GLOBAL.get().map(|c| &**c)
     }
 
     pub fn progress_enabled(&self) -> bool {
         self.tty && !self.quiet
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live.load(Acquire)
+    }
+
+    /// Hands the terminal to the live view (`true`) or takes it back (`false`),
+    /// which returns the lines that would have been printed meanwhile.
+    pub fn set_live(&self, on: bool) -> Vec<String> {
+        let mut h = self.held.lock().unwrap();
+        self.live.store(on, Release);
+        if on {
+            return Vec::new();
+        }
+        let mut lines = std::mem::take(&mut h.lines);
+        if h.dropped > 0 {
+            lines.push(format!("rorrim: ({} more messages not shown)", h.dropped));
+            h.dropped = 0;
+        }
+        lines
+    }
+
+    /// Whether a message of this level is wanted anywhere (the live view takes them all).
+    pub fn wants(&self, level: u8) -> bool {
+        self.verbose >= level || self.is_live()
+    }
+
+    /// A message: printed when `verbose >= level` (errors and warnings use 0), and
+    /// always shown in the live view, except chatter (`Info`) the user did not ask for.
+    pub fn emit(&self, kind: Ev, level: u8, msg: impl Display) {
+        let shown = self.verbose >= level;
+        if !shown && !(kind != Ev::Info && self.is_live()) {
+            return;
+        }
+        let text = msg.to_string();
+        let line = || match kind {
+            Ev::Error | Ev::Warn => format!("rorrim: {text}"),
+            _ => text.clone(),
+        };
+        {
+            let mut h = self.held.lock().unwrap();
+            if self.is_live() {
+                if shown {
+                    if h.lines.len() < HELD_MAX {
+                        h.lines.push(line());
+                    } else {
+                        h.dropped += 1;
+                    }
+                }
+                drop(h);
+                let mut q = self.events.lock().unwrap();
+                if q.len() >= EVENTS_PENDING {
+                    q.pop_front();
+                }
+                q.push_back(Event { at: Instant::now(), kind, text });
+                return;
+            }
+        }
+        if shown {
+            self.log(line());
+        }
+    }
+
+    pub fn drain_events(&self) -> Vec<Event> {
+        self.events.lock().unwrap().drain(..).collect()
     }
 
     fn clear_locked(&self, err: &mut impl Write) {
@@ -128,13 +287,13 @@ pub fn parse_size(s: &str) -> Option<u64> {
     num.trim().parse::<f64>().ok().map(|v| (v * mul as f64) as u64)
 }
 
-fn hms(secs: u64) -> String {
+pub fn hms(secs: u64) -> String {
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
 /// Renders the status line until `stop` is set.
-pub async fn ticker(stats: std::sync::Arc<Stats>, console: std::sync::Arc<Console>, stop: std::sync::Arc<AtomicBool>) {
+pub async fn ticker(stats: Arc<Stats>, console: Arc<Console>, stop: Arc<AtomicBool>) {
     if !console.progress_enabled() {
         return;
     }

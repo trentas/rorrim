@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 
 use tokio::task::JoinHandle;
 
@@ -20,6 +20,10 @@ const BUF: usize = 1 << 20;
 
 #[derive(Debug)]
 pub struct Chunk {
+    /// Where this range began (only the live view cares).
+    pub start: u64,
+    /// The stream working on it, `usize::MAX` before one picks it up.
+    lane: AtomicUsize,
     /// Bytes received from the network up to here (drives stealing and progress).
     pub recv: AtomicU64,
     /// Bytes durably handed to the kernel up to here (drives the status file).
@@ -39,6 +43,8 @@ const STALL_MS: u64 = 1000;
 impl Chunk {
     pub fn new(start: u64, end: u64) -> Chunk {
         Chunk {
+            start,
+            lane: AtomicUsize::new(usize::MAX),
             recv: AtomicU64::new(start),
             written: AtomicU64::new(start),
             end: AtomicU64::new(end),
@@ -46,6 +52,14 @@ impl Chunk {
             started: OnceLock::new(),
             last_ms: AtomicU64::new(0),
         }
+    }
+
+    pub fn lane(&self) -> Option<usize> {
+        Some(self.lane.load(Relaxed)).filter(|&l| l != usize::MAX)
+    }
+
+    pub fn set_lane(&self, lane: usize) {
+        self.lane.store(lane, Relaxed);
     }
 
     /// Bytes/s since data started flowing for this range. None until enough
@@ -66,6 +80,7 @@ pub struct Sink {
     file: Arc<File>,
     chunk: Arc<Chunk>,
     stats: Arc<Stats>,
+    lane: usize,
     pos: u64,
     buf: Vec<u8>,
     buf_off: u64,
@@ -74,9 +89,9 @@ pub struct Sink {
 }
 
 impl Sink {
-    pub fn new(file: Arc<File>, chunk: Arc<Chunk>, stats: Arc<Stats>) -> Sink {
+    pub fn new(file: Arc<File>, chunk: Arc<Chunk>, stats: Arc<Stats>, lane: usize) -> Sink {
         let pos = chunk.recv.load(Acquire);
-        Sink { file, chunk, stats, pos, buf: Vec::with_capacity(BUF), buf_off: pos, spare: None, inflight: None }
+        Sink { file, chunk, stats, lane, pos, buf: Vec::with_capacity(BUF), buf_off: pos, spare: None, inflight: None }
     }
 
     /// Next offset this sink expects.
@@ -92,6 +107,9 @@ impl Sink {
     /// Accepts bytes at `pos()`. Returns `false` once the range is complete;
     /// the caller should stop reading (bytes past the end are dropped).
     pub async fn write(&mut self, data: &[u8]) -> io::Result<bool> {
+        if self.stats.paused.load(Relaxed) {
+            self.stats.wait_unpaused().await;
+        }
         let end = self.end();
         if self.pos >= end {
             return Ok(false);
@@ -113,6 +131,9 @@ impl Sink {
             }
         }
         self.stats.bytes_done.fetch_add(n as u64, Relaxed);
+        if let Some(l) = self.stats.lanes.get(self.lane) {
+            l.fetch_add(n as u64, Relaxed);
+        }
         if self.buf.len() >= BUF {
             self.flush().await?;
         }

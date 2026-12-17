@@ -9,7 +9,9 @@ mod pool;
 mod sink;
 mod stats;
 mod tls;
+mod tui;
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -140,6 +142,9 @@ struct Cli {
     /// No progress line
     #[arg(short = 'q', long)]
     quiet: bool,
+    /// A one-line status instead of the full-screen live view
+    #[arg(long)]
+    no_tui: bool,
     /// Stop after N errors
     #[arg(long, value_name = "N", default_value_t = 0)]
     max_errors: u64,
@@ -240,7 +245,8 @@ async fn run(cli: Cli, patterns: Vec<PatternSpec>) -> Result<ExitCode> {
     });
 
     let console = Arc::new(Console::new(cli.quiet, cli.verbose));
-    let stats = Arc::new(Stats::default());
+    console.install();
+    let stats = Arc::new(Stats::new(parallel));
     let bopts = BackendOpts {
         parallel,
         connections: cli.connections,
@@ -286,22 +292,70 @@ async fn run(cli: Cli, patterns: Vec<PatternSpec>) -> Result<ExitCode> {
 
     let started = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
-    let ticker = tokio::spawn(stats::ticker(stats.clone(), console.clone(), stop.clone()));
-    let result = tokio::select! {
-        r = engine.run() => r,
-        _ = tokio::signal::ctrl_c() => {
-            engine.save_all_status();
-            stop.store(true, Relaxed);
-            console.clear_status();
-            eprintln!("\nrorrim: interrupted; run again with -c to resume");
-            return Ok(ExitCode::from(130));
+    let quit = Arc::new(tokio::sync::Notify::new());
+    let want_live = !cli.no_tui && !cli.dry_run && console.progress_enabled() && tui::supported();
+    let mut live: Option<tui::Tui> = None;
+    let mut ticker = None;
+    if !want_live {
+        ticker = Some(tokio::spawn(stats::ticker(stats.clone(), console.clone(), stop.clone())));
+    }
+    // The live view opens only once the run has lasted a moment: an instant
+    // mirror should not flash the whole screen.
+    let opening = tokio::time::sleep(Duration::from_millis(300));
+    tokio::pin!(opening);
+    let mut pending_open = want_live;
+    let run = engine.run();
+    tokio::pin!(run);
+    let result = loop {
+        tokio::select! {
+            r = &mut run => break Some(r),
+            _ = tokio::signal::ctrl_c() => break None,
+            _ = quit.notified() => break None,
+            _ = &mut opening, if pending_open => {
+                pending_open = false;
+                let info = tui::Info {
+                    source: engine.describe_source(),
+                    target: target.display().to_string(),
+                    version: env!("CARGO_PKG_VERSION"),
+                };
+                live = tui::Tui::start(info, stats.clone(), console.clone(), engine.clone(), quit.clone()).ok();
+                if live.is_none() {
+                    ticker = Some(tokio::spawn(stats::ticker(stats.clone(), console.clone(), stop.clone())));
+                }
+            }
         }
     };
+    let took = started.elapsed();
     stop.store(true, Relaxed);
-    let _ = ticker.await;
+    let had_live = live.is_some();
+    let Some(result) = result else {
+        engine.save_all_status();
+        drop(live.map(tui::Tui::finish));
+        flush_held(&console, had_live);
+        console.clear_status();
+        eprintln!("\nrorrim: interrupted; run again with -c to resume");
+        return Ok(ExitCode::from(130));
+    };
+    if let Some(t) = ticker {
+        let _ = t.await;
+    }
+    let receipt = live.and_then(tui::Tui::finish);
+    flush_held(&console, had_live);
     result?;
-    print_summary(&console, &stats, started.elapsed(), cli.dry_run);
+    print_summary(&console, &stats, took, cli.dry_run);
+    if let Some(line) = receipt.and_then(|r| r.line(&stats, parallel, std::io::stdout().is_terminal())) {
+        console.out(line);
+    }
     Ok(if stats.errors.load(Relaxed) > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+/// Prints what was logged while the live view had the terminal.
+fn flush_held(console: &Console, had_live: bool) {
+    if had_live {
+        for line in console.set_live(false) {
+            eprintln!("{line}");
+        }
+    }
 }
 
 fn print_summary(console: &Console, s: &Stats, took: Duration, dry: bool) {
