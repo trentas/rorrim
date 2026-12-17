@@ -66,6 +66,7 @@ Read from `MirrorJob.cc`, `FileSet.cc` and `pgetJob.cc` (lftp 4.9):
 | Writes | sequential | positioned `pwrite` with double buffering off the async threads |
 | FTP round trips | `PASV`, `RETR`, then `MDTM` one at a time | `EPSV` + `RETR` + `MDTM` in one write; `MLSD <path>` without `CWD` |
 | FTP | — | EPSV/PASV ignoring NATed addresses, REST+ABOR ranges, adapts to "too many connections" |
+| HTTP connections | HTTP/1.1 | HTTP/1.1, one TCP connection per stream. HTTP/2 would put every stream on one connection and cap the job at one flow's speed: 20× slower over a link limited per connection, 3× at 100 ms RTT |
 
 ## Benchmarks
 

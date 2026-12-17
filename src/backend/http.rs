@@ -45,6 +45,10 @@ impl HttpBackend {
             .connect_timeout(o.timeout)
             .read_timeout(o.timeout)
             .pool_max_idle_per_host(o.parallel * 2)
+            // One TCP connection per stream. HTTP/2 would carry every stream
+            // over a single connection, back to one flow's speed: what
+            // parallel streams exist to get past.
+            .http1_only()
             .tcp_nodelay(true);
         if o.insecure {
             b = b.danger_accept_invalid_certs(true);
