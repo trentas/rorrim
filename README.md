@@ -132,9 +132,74 @@ through `SSH_ASKPASS`, so no tty is needed.
 * The local side of a mirror is always the target. Reverse mirroring
   (`-R`, upload) is not implemented yet.
 
-## Build and test
+## Build and install
+
+You need Rust 1.88 or newer and a C toolchain: rustc links through `cc`, and
+`ring` (used for TLS) compiles some C and assembly. OpenSSL is not needed,
+because TLS uses rustls with Mozilla's root certificates built in.
+
+### Packages on Debian and Ubuntu
+
+Pick the line for your release. `apt-cache policy rustc` shows which Rust apt
+offers, and `./configure` tells you which case you are in.
+
+**Ubuntu 26.04, Debian testing**, or any release whose `rustc` is 1.88 or newer.
+Everything comes from apt:
 
 ```sh
-cargo build --release
-cargo test            # unit tests + end-to-end tests through the binary
+sudo apt install make gcc libc6-dev ca-certificates rustc cargo openssh-client
 ```
+
+**Debian 13 (Rust 1.85), Ubuntu 24.04 (1.75)** and older releases have a Rust
+that is too old. Install the rest from apt and Rust with rustup:
+
+```sh
+sudo apt install make gcc libc6-dev ca-certificates curl openssh-client
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+. "$HOME/.cargo/env"
+```
+
+| Package | Needed for |
+|---|---|
+| `make` | the Makefile |
+| `gcc`, `libc6-dev` | linking, and the C parts of `ring` (`build-essential` also covers them) |
+| `rustc`, `cargo` | compiling, when apt's version is 1.88 or newer (otherwise rustup) |
+| `ca-certificates` | cargo downloading crates over HTTPS |
+| `curl` | only to install rustup |
+| `openssh-client` | only at run time, for `sftp://`: rorrim runs `ssh` |
+
+### Build
+
+```sh
+./configure          # optional: checks the tools; --prefix=DIR (default /usr/local)
+make                 # builds target/release/rorrim
+sudo make install    # copies it to /usr/local/bin
+```
+
+`./configure` checks for make, cargo, rustc (version included), a working C
+compiler and ssh. When something is missing it prints the package to install.
+`make install` does not rebuild if `make` has already run, so root does not need
+Rust. Other targets: `make check` runs the tests, `make uninstall` removes the
+binary, `make clean` removes `target/`, and `make distclean` also removes
+`config.mk`. Without `./configure`, pass the variables to make, for example
+`make install PREFIX=$HOME/.local`. `DESTDIR` works for staged installs. The
+first `make` downloads the crates: with a vendored or pre-fetched set, use
+`make CARGOFLAGS="--locked --offline"`.
+
+Plain cargo works too: `cargo build --release` and `cargo test` (unit tests
+plus end-to-end tests through the binary).
+
+### Troubleshooting
+
+* **`cargo not found` or `rustc ... is too old`**: install the packages for your
+  release above. After rustup, `./configure` finds `~/.cargo/bin` even before
+  the shell's `PATH` includes it.
+* **`make: warning: Clock skew detected`**, or `configure` reports sources dated
+  in the future: the clock is behind the files' dates. This is common in a VM
+  after a suspend, or with a tree copied with its dates (`scp -p`, `rsync -t`).
+  make then rebuilds on every run, so `sudo make install` would run cargo as
+  root. Fix the clock with `sudo chronyc makestep` (or
+  `sudo timedatectl set-ntp true`), then run `make` again.
+* **A tree copied from another machine**: run `make clean` first. A `target/`
+  built on another OS or architecture is of no use, and it can take more than a
+  GiB.

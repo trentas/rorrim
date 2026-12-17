@@ -1,0 +1,189 @@
+#!/bin/sh
+# Checks the build tools and writes config.mk for the Makefile.
+# Running it is optional: without config.mk the Makefile uses its defaults.
+
+set -u
+
+prefix=/usr/local
+bindir=
+
+usage() {
+	cat <<EOF
+Usage: ./configure [OPTION]...
+
+  --prefix=DIR    install under DIR (default: /usr/local)
+  --bindir=DIR    install the binary in DIR (default: PREFIX/bin)
+  -h, --help      show this help
+
+Environment: CARGO, RUSTC and CC choose the tools (default: cargo, rustc, cc).
+EOF
+}
+
+for arg in "$@"; do
+	case $arg in
+	--prefix=*) prefix=${arg#*=} ;;
+	--bindir=*) bindir=${arg#*=} ;;
+	-h | --help) usage; exit 0 ;;
+	*) echo "configure: unknown option: $arg" >&2; usage >&2; exit 2 ;;
+	esac
+done
+
+cd "$(dirname "$0")" || exit 1
+
+errors=0
+fail() { echo "no"; echo "  error: $*" >&2; errors=$((errors + 1)); }
+warn() { echo "no"; echo "  warning: $*" >&2; }
+
+# Debian/Ubuntu packages that would fix what is missing, printed at the end.
+apt_pkgs=
+want() {
+	for p in "$@"; do
+		case " $apt_pkgs " in *" $p "*) ;; *) apt_pkgs="${apt_pkgs:+$apt_pkgs }$p" ;; esac
+	done
+}
+
+# version_ge A B: is version A >= version B?
+version_ge() {
+	[ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)" = "$2" ]
+}
+
+# rustup puts cargo in ~/.cargo/bin, which may not be in PATH yet.
+find_tool() {
+	command -v "$1" 2>/dev/null && return
+	[ -x "$HOME/.cargo/bin/$1" ] && echo "$HOME/.cargo/bin/$1"
+}
+
+need=$(sed -n 's/^rust-version *= *"\([0-9.]*\)".*/\1/p' Cargo.toml)
+
+# Where to get Rust: apt when it offers a recent enough rustc, rustup otherwise.
+rust_hint="install Rust with rustup: https://rustup.rs"
+rust_from_apt=
+rust_needed=
+has_apt=
+if command -v apt-cache >/dev/null 2>&1; then
+	has_apt=1
+	apt_rustc=$(apt-cache policy rustc 2>/dev/null |
+		sed -n 's/^ *Candidate: \([0-9][0-9]*\.[0-9][0-9]*\(\.[0-9][0-9]*\)\{0,1\}\).*/\1/p')
+	if [ -z "$apt_rustc" ]; then
+		: # no rustc package here: rustup
+	elif version_ge "$apt_rustc" "$need"; then
+		rust_hint="sudo apt install rustc cargo (apt offers $apt_rustc)"
+		rust_from_apt=1
+	else
+		rust_hint="$rust_hint (apt only offers $apt_rustc)"
+	fi
+fi
+need_rust() {
+	rust_needed=1
+	if [ -n "$rust_from_apt" ]; then
+		want rustc cargo
+	elif ! command -v curl >/dev/null 2>&1; then
+		want curl ca-certificates # to run the rustup installer
+	fi
+}
+
+printf 'checking for make... '
+if command -v make >/dev/null 2>&1; then
+	command -v make
+else
+	fail "make not found: sudo apt install make"
+	want make
+fi
+
+printf 'checking for cargo... '
+cargo=${CARGO:-$(find_tool cargo)}
+if [ -n "$cargo" ] && "$cargo" --version >/dev/null 2>&1; then
+	echo "$cargo"
+else
+	cargo=cargo
+	fail "cargo not found: $rust_hint"
+	need_rust
+fi
+
+printf 'checking for rustc >= %s... ' "$need"
+rustc=${RUSTC:-}
+if [ -z "$rustc" ]; then
+	# Prefer the rustc next to cargo, so both come from the same toolchain.
+	if [ -x "$(dirname "$cargo")/rustc" ]; then
+		rustc=$(dirname "$cargo")/rustc
+	else
+		rustc=$(find_tool rustc)
+	fi
+fi
+have=$("${rustc:-rustc}" --version 2>/dev/null | sed -n 's/^rustc \([0-9][0-9.]*\).*/\1/p')
+if [ -z "$have" ]; then
+	fail "rustc not found: $rust_hint"
+	need_rust
+elif ! version_ge "$have" "$need"; then
+	case $rustc in
+	*/.cargo/bin/*) fail "rustc $have is too old, rorrim needs $need or newer: rustup update" ;;
+	*) fail "rustc $have is too old, rorrim needs $need or newer: $rust_hint"; need_rust ;;
+	esac
+else
+	echo "$have"
+fi
+
+printf 'checking for a working C compiler... '
+cc=${CC:-cc}
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/rorrim-configure.XXXXXX") || exit 1
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM
+printf '#include <stdio.h>\nint main(void) { return 0; }\n' >"$tmp/t.c"
+if "$cc" "$tmp/t.c" -o "$tmp/t" >/dev/null 2>&1; then
+	echo "$cc"
+else
+	# rustc links through cc, and the ring crate (TLS) compiles C and assembly.
+	fail "$cc cannot build a C program: sudo apt install gcc libc6-dev"
+	want gcc libc6-dev
+fi
+
+if [ -n "$has_apt" ]; then
+	printf 'checking for CA certificates (cargo downloads crates over HTTPS)... '
+	if [ -s /etc/ssl/certs/ca-certificates.crt ]; then
+		echo "yes"
+	else
+		fail "no /etc/ssl/certs/ca-certificates.crt: sudo apt install ca-certificates"
+		want ca-certificates
+	fi
+fi
+
+printf 'checking for ssh (needed at run time for sftp://)... '
+if command -v ssh >/dev/null 2>&1; then
+	command -v ssh
+else
+	warn "ssh not found: sftp:// URLs will not work until you sudo apt install openssh-client"
+	want openssh-client
+fi
+
+# Sources dated in the future (clock behind, as in a VM after a suspend, or a
+# tree copied with its dates) make make rebuild on every run, sudo make
+# install included.
+printf 'checking that the clock is not behind the sources... '
+future=$(find Cargo.toml Cargo.lock src -newer "$tmp/t.c" 2>/dev/null | wc -l | tr -d ' ')
+if [ "$future" -eq 0 ]; then
+	echo "yes"
+else
+	warn "$future source file(s) dated in the future: fix the clock (sudo chronyc makestep, or sudo timedatectl set-ntp true), or make rebuilds every time"
+fi
+
+if [ -n "$has_apt" ] && [ -n "$apt_pkgs" ]; then
+	echo "to install everything missing: sudo apt install $apt_pkgs" >&2
+fi
+if [ -n "$rust_needed" ] && [ -z "$rust_from_apt" ]; then
+	echo "to install Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal" >&2
+fi
+
+if [ "$errors" -gt 0 ]; then
+	echo "configure: $errors problem(s) found, config.mk not written" >&2
+	exit 1
+fi
+
+{
+	echo "# Written by ./configure. Edit, or run ./configure again."
+	echo "PREFIX = $prefix"
+	echo "BINDIR = ${bindir:-\$(PREFIX)/bin}"
+	echo "CARGO = $cargo"
+} >config.mk
+
+echo "wrote config.mk: binary goes to ${bindir:-$prefix/bin}"
+echo "now run: make && sudo make install"

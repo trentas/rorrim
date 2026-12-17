@@ -2,6 +2,7 @@
 name = "rorrim"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Absurdly fast lftp-style `mirror -c` in Rust: SFTP, FTP/FTPS, HTTP(S) and local sources"
 license = "MIT"
 
