@@ -66,6 +66,10 @@ enum OpenMode {
     Keep,
 }
 
+/// A range whose data stopped coming for this long may be taken over whole
+/// (only where the stalled read can be dropped).
+const RESCUE_MS: u64 = 2000;
+
 struct Chunks {
     list: Vec<Arc<Chunk>>,
     pending: usize,
@@ -278,6 +282,10 @@ impl Ctx {
         let o = &self.opts;
         let min = o.min_chunk.max(64 * 1024);
         let min_eta = 4.0 * self.backend.split_cost();
+        // Ranges whose data stopped coming can be taken over whole, the stalled
+        // request dropped: else the job waits out the stall, up to the timeout.
+        let rescue = self.backend.can_abandon()
+            && self.stats.since_resume().is_none_or(|d| d.as_millis() as u64 >= RESCUE_MS);
         let cand = {
             let active = self.active.lock().unwrap();
             let rates: Vec<f64> = active.iter().filter_map(|j| j.chunk.rate()).collect();
@@ -290,7 +298,8 @@ impl Ctx {
                         return None;
                     }
                     let rem = end.saturating_sub(j.chunk.recv.load(Acquire));
-                    if rem < 2 * min {
+                    let stuck = rescue && rem > 0 && j.chunk.quiet_ms().is_some_and(|q| q >= RESCUE_MS);
+                    if rem < 2 * min && !stuck {
                         return None;
                     }
                     // Time this range still needs at its own rate (or the average one).
@@ -298,20 +307,27 @@ impl Ctx {
                         Some(r) if r > 0.0 => rem as f64 / r,
                         _ => f64::INFINITY,
                     };
-                    (eta >= min_eta).then(|| (eta, rem, end, j.clone()))
+                    (stuck || eta >= min_eta).then(|| (stuck, eta, rem, end, j.clone()))
                 })
-                .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-                .map(|(_, _, end, j)| (end, j, avg))
+                .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))
+                .map(|(stuck, _, _, end, j)| (end, stuck, j, avg))
         };
-        let Some((seen_end, cand, avg)) = cand else { return Steal::Nothing };
-        let mut c = cand.file.chunks.lock().unwrap();
+        let Some((seen_end, stuck, cand, avg)) = cand else { return Steal::Nothing };
+        let c = cand.file.chunks.lock().unwrap();
         if c.finalized || cand.chunk.done.load(Acquire) {
             return Steal::Raced;
         }
-        if o.pget_n > 0 && c.created >= o.pget_n {
+        // A takeover replaces a stream instead of adding one: not capped.
+        if !stuck && o.pget_n > 0 && c.created >= o.pget_n {
             return Steal::Nothing;
         }
         let recv = cand.chunk.recv.load(Acquire);
+        if stuck {
+            if recv >= seen_end || cand.chunk.end.compare_exchange(seen_end, recv, AcqRel, Acquire).is_err() {
+                return Steal::Raced;
+            }
+            return self.split_off(&cand, c, recv, seen_end, true);
+        }
         if seen_end.saturating_sub(recv) < 2 * min {
             return Steal::Raced;
         }
@@ -335,7 +351,11 @@ impl Ctx {
         if mid >= seen_end || cand.chunk.end.compare_exchange(seen_end, mid, AcqRel, Acquire).is_err() {
             return Steal::Raced;
         }
-        let end = seen_end;
+        self.split_off(&cand, c, mid, seen_end, false)
+    }
+
+    /// Registers `[mid, end)`, just cut from `cand`'s range, as a new job.
+    fn split_off(&self, cand: &Job, mut c: std::sync::MutexGuard<'_, Chunks>, mid: u64, end: u64, takeover: bool) -> Steal {
         let nc = Arc::new(Chunk::new(mid, end));
         self.jobs.fetch_add(1, AcqRel);
         c.list.push(nc.clone());
@@ -351,12 +371,19 @@ impl Ctx {
             self.segmented.lock().unwrap().push(cand.file.clone());
         }
         self.stats.splits.fetch_add(1, Relaxed);
-        if self.console.wants(3) {
+        if takeover {
+            cand.chunk.cut();
+            if self.console.wants(1) {
+                let quiet = cand.chunk.quiet_ms().unwrap_or(0) as f64 / 1000.0;
+                let msg = format!("Taking over `{}' at {} ({} left): no data for {quiet:.1}s", cand.file.rel, human(mid), human(end - mid));
+                self.console.emit(Ev::Split, 1, msg);
+            }
+        } else if self.console.wants(3) {
             let victim = cand.chunk.rate().map(|r| format!(", victim at {}/s", human(r as u64))).unwrap_or_default();
             let msg = format!("Splitting `{}' at {} ({} left{victim})", cand.file.rel, human(mid), human(end - mid));
             self.console.emit(Ev::Split, 3, msg);
         }
-        Steal::Got(Job { file: cand.file, chunk: nc })
+        Steal::Got(Job { file: cand.file.clone(), chunk: nc })
     }
 }
 
@@ -889,9 +916,18 @@ async fn transfer(ctx: &Arc<Ctx>, job: &Job, lane: usize) -> Result<()> {
     let mut sink = Sink::new(f, job.chunk.clone(), ctx.stats.clone(), lane);
     let mut attempt = 0;
     loop {
+        if sink.pos() >= sink.end() {
+            // Taken over by another stream while waiting to retry.
+            break;
+        }
         let before = sink.pos();
         let want_mtime = job.file.prec > 0 && job.file.mtime.is_some();
-        let r = ctx.backend.read_range(&job.file.rel, job.file.size, want_mtime, &mut sink).await.and_then(|exact| {
+        let r = tokio::select! {
+            r = ctx.backend.read_range(&job.file.rel, job.file.size, want_mtime, &mut sink) => r,
+            // Another stream took the range over: drop the stalled request.
+            _ = job.chunk.cut_off() => Ok(None),
+        };
+        let r = r.and_then(|exact| {
             // Use the server's exact time only if it agrees with the listing (same timezone).
             if let (Some(x), Some(m)) = (exact, job.file.mtime)
                 && (x - m).abs() <= job.file.prec {
@@ -907,6 +943,7 @@ async fn transfer(ctx: &Arc<Ctx>, job: &Job, lane: usize) -> Result<()> {
         });
         match r {
             Ok(()) => break,
+            Err(_) if sink.pos() >= sink.end() => break,
             Err(e) if !is_permanent(&e) => {
                 if sink.pos() > before {
                     attempt = 0;
@@ -918,7 +955,10 @@ async fn transfer(ctx: &Arc<Ctx>, job: &Job, lane: usize) -> Result<()> {
                 }
                 ctx.stats.retries.fetch_add(1, Relaxed);
                 ctx.console.emit(Ev::Retry, 1, format!("{}: {e:#}; retrying at {}", job.file.rel, sink.pos()));
-                tokio::time::sleep(backoff(attempt)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff(attempt)) => {}
+                    _ = job.chunk.cut_off() => {}
+                }
             }
             Err(e) => {
                 let _ = sink.finish().await;

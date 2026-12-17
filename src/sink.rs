@@ -35,6 +35,8 @@ pub struct Chunk {
     started: OnceLock<(Instant, u64)>,
     /// Milliseconds after `started` of the latest write: detects stalled streams.
     last_ms: AtomicU64,
+    /// Fired when another stream takes this whole range over.
+    cut: tokio::sync::Notify,
 }
 
 /// A stream that delivered nothing for this long counts as stalled.
@@ -51,7 +53,24 @@ impl Chunk {
             done: AtomicBool::new(false),
             started: OnceLock::new(),
             last_ms: AtomicU64::new(0),
+            cut: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Milliseconds since the last bytes arrived; None before the first ones.
+    pub fn quiet_ms(&self) -> Option<u64> {
+        let (t0, _) = self.started.get()?;
+        Some((t0.elapsed().as_millis() as u64).saturating_sub(self.last_ms.load(Relaxed)))
+    }
+
+    /// Tells the stream on this range that another one took it over.
+    pub fn cut(&self) {
+        self.cut.notify_one();
+    }
+
+    /// Resolves once another stream has taken this range over.
+    pub async fn cut_off(&self) {
+        self.cut.notified().await
     }
 
     pub fn lane(&self) -> Option<usize> {
@@ -141,8 +160,12 @@ impl Sink {
     }
 
     async fn wait_inflight(&mut self) -> io::Result<()> {
-        if let Some(h) = self.inflight.take() {
-            let (mut b, upto) = h.await.map_err(io::Error::other)??;
+        // Awaited in place: if the read is dropped meanwhile (a stalled stream
+        // cut off), the write stays tracked and `finish` still waits for it.
+        if let Some(h) = self.inflight.as_mut() {
+            let r = h.await;
+            self.inflight = None;
+            let (mut b, upto) = r.map_err(io::Error::other)??;
             b.clear();
             self.spare = Some(b);
             self.chunk.written.fetch_max(upto, AcqRel);

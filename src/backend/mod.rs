@@ -94,6 +94,13 @@ impl Backend {
         }
     }
 
+    /// Whether a read may be dropped half way without harming what it ran
+    /// on: an HTTP response just closes its connection, but an FTP data
+    /// transfer or SFTP handle would leave its session out of step.
+    pub fn can_abandon(&self) -> bool {
+        matches!(self, Backend::Http(_))
+    }
+
     /// Rough seconds lost when a range is split off (new request, connection,
     /// TCP slow start, ABOR...). Splitting only pays when the victim still has
     /// several times this left to run.

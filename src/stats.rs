@@ -40,6 +40,9 @@ pub struct Stats {
     pub lanes_on: AtomicUsize,
     pub paused: AtomicBool,
     resume: tokio::sync::Notify,
+    /// When transfers last resumed after a pause, as `Instant` since `epoch`;
+    /// silence before that is not a stall.
+    resumed: Mutex<Option<Instant>>,
     /// Files finished since the live view last looked (only while it runs).
     pub finished: Mutex<Vec<Finished>>,
 }
@@ -64,8 +67,14 @@ impl Stats {
     pub fn set_paused(&self, on: bool) {
         self.paused.store(on, Release);
         if !on {
+            *self.resumed.lock().unwrap() = Some(Instant::now());
             self.resume.notify_waiters();
         }
+    }
+
+    /// Time since transfers last resumed after a pause (None: never paused).
+    pub fn since_resume(&self) -> Option<Duration> {
+        self.resumed.lock().unwrap().map(|t| t.elapsed())
     }
 
     pub async fn wait_unpaused(&self) {

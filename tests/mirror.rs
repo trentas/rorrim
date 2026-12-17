@@ -258,3 +258,73 @@ fn permissions_follow_source() {
     assert_eq!(fs::metadata(dst.join("a.txt")).unwrap().mode() & 0o777, 0o600);
     let _ = SystemTime::now();
 }
+
+/// A tiny HTTP/1.1 server for one file, `f.bin`. Its first GET of the file
+/// sends 256 KiB and then goes silent for 30 s, like a stalled connection.
+fn stalling_http_server(body: Vec<u8>) -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (body, stalled) = (Arc::new(body), Arc::new(AtomicBool::new(false)));
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let (body, stalled) = (body.clone(), stalled.clone());
+            std::thread::spawn(move || {
+                let mut rd = BufReader::new(conn.try_clone().unwrap());
+                let (mut line, mut range) = (String::new(), None);
+                rd.read_line(&mut line).unwrap();
+                let path = line.split(' ').nth(1).unwrap_or("/").to_string();
+                loop {
+                    let mut h = String::new();
+                    if rd.read_line(&mut h).unwrap() <= 2 {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        let (a, b) = v.trim().split_once('-').unwrap();
+                        range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().ok()));
+                    }
+                }
+                if path == "/" {
+                    let page = format!("<html><body><pre><a href=\"f.bin\">f.bin</a>    14-Nov-2023 22:13    {}\n</pre></body></html>", body.len());
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+                    return;
+                }
+                let (a, b) = range.map_or((0, body.len() - 1), |(a, b)| (a, b.unwrap_or(body.len() - 1)));
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nLast-Modified: Tue, 14 Nov 2023 22:13:20 GMT\r\nConnection: close\r\n\r\n",
+                    b - a + 1,
+                    body.len()
+                );
+                if !stalled.swap(true, Ordering::SeqCst) {
+                    let _ = conn.write_all(&body[a..(a + (256 << 10)).min(b + 1)]);
+                    let _ = conn.flush();
+                    std::thread::sleep(Duration::from_secs(30));
+                    return;
+                }
+                let _ = conn.write_all(&body[a..=b]);
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn http_stalled_range_is_taken_over() {
+    let t = tempfile::tempdir().unwrap();
+    let dst = t.path().join("dst");
+    let body = data(8 << 20, 3);
+    let port = stalling_http_server(body.clone());
+    let started = std::time::Instant::now();
+    let url = format!("http://127.0.0.1:{port}/");
+    let (ok, out) = rorrim(&["-v", "-P", "2", &url, dst.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    assert!(out.contains("Taking over `f.bin'"), "{out}");
+    assert!(started.elapsed() < Duration::from_secs(20), "waited out the stall: {:?}\n{out}", started.elapsed());
+    assert_eq!(fs::read(dst.join("f.bin")).unwrap(), body);
+    assert!(!dst.join("f.bin.lftp-pget-status").exists());
+}
