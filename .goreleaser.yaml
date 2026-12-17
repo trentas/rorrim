@@ -65,6 +65,10 @@ homebrew_casks:
         url: ssh://git@github.com/trentas/homebrew-tap.git
         private_key: "{{ .Env.HOMEBREW_TAP_DEPLOY_KEY }}"
         ssh_command: ssh -i {{ .KeyPath }} -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -F /dev/null
+    # Pushed only when release.yml says the deploy key is there (TAP_PUSH).
+    # Otherwise the cask is still written to dist/homebrew/Casks/rorrim.rb, for
+    # a commit to the tap by hand.
+    skip_upload: '{{ if ne (envOrDefault "TAP_PUSH" "false") "true" }}true{{ end }}'
     homepage: https://github.com/trentas/rorrim
     description: "Fast lftp-compatible mirror -c for SFTP, FTP/FTPS and HTTP(S)"
     license: mit
