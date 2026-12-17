@@ -22,7 +22,8 @@ builds:
       - x86_64-apple-darwin
 
   # Linux: cross-compiled with cargo-zigbuild, which links against an older
-  # glibc than the build host's, so the binary runs on older distributions.
+  # glibc than the build host's (2.30 with zig 0.15), so the binary runs on
+  # older distributions.
   # TLS is rustls with built-in roots, so no OpenSSL is linked.
   - id: rorrim-linux
     builder: rust
@@ -107,5 +108,6 @@ release:
 
     Or take the archive for your system, check it with `shasum -a 256 -c SHA256SUMS`
     (`sha256sum -c` on Linux), and put `rorrim` in your `PATH`. macOS (Apple
-    silicon and Intel) and Linux (x86_64 and arm64, glibc). The binaries are not
-    signed: outside Homebrew, macOS may need `xattr -d com.apple.quarantine rorrim`.
+    silicon and Intel) and Linux (x86_64 and arm64, glibc 2.30 or newer: Ubuntu
+    20.04, Debian 11, RHEL 9 and later). The binaries are not signed: outside
+    Homebrew, macOS may need `xattr -d com.apple.quarantine rorrim`.
