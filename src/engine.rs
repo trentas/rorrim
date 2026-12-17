@@ -16,9 +16,9 @@ use std::fs::{self, File, FileTimes, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use tokio::task::JoinSet;
@@ -190,6 +190,9 @@ struct Ctx {
     jobs: AtomicUsize,
     /// Wakes idle workers when a new range starts running (something to steal).
     wake: tokio::sync::Notify,
+    started: Instant,
+    /// When the scan last queued a file, in ms since `started`.
+    last_queued_ms: AtomicU64,
 }
 
 impl Ctx {
@@ -238,6 +241,19 @@ impl Ctx {
                 let _ = f.write_status(&c);
             }
         }
+    }
+
+    /// While the scan runs, how many seconds of work a split may take: enough
+    /// that a split's own cost stays small (1/16), and longer the longer the
+    /// scan has gone without finding a file. None once the scan is done, or when
+    /// `--use-pget-n` caps the segments (small pieces would use them up).
+    fn scan_piece(&self) -> Option<f64> {
+        if self.stats.scan_done.load(Acquire) || self.opts.pget_n > 0 {
+            return None;
+        }
+        let now = self.started.elapsed().as_millis() as u64;
+        let quiet = now.saturating_sub(self.last_queued_ms.load(Relaxed)) as f64 / 1000.0;
+        Some((16.0 * self.backend.split_cost()).max(1.0).max(quiet / 2.0))
     }
 
     /// Splits the largest running range in two and returns the upper half.
@@ -307,7 +323,14 @@ impl Ctx {
             (Some(v), Some(t)) if v + t > 0.0 => (v / (v + t)).clamp(0.0, 0.75),
             _ => 0.5,
         };
-        let keep = ((rem as f64 * keep) as u64).clamp(min, rem - min);
+        let mut keep = ((rem as f64 * keep) as u64).clamp(min, rem - min);
+        if let Some(secs) = self.scan_piece() {
+            // The scan may still find files, and they would wait behind long
+            // ranges: take only a short piece off the end, and come back soon.
+            // With no rate known yet, a few minimum chunks: waiting would idle the stream.
+            let piece = avg.filter(|&r| r > 0.0).map_or(4 * min, |r| ((r * secs) as u64).max(min));
+            keep = keep.max(rem.saturating_sub(piece));
+        }
         let mid = (recv + keep + 0xFFFF) & !0xFFFF;
         if mid >= seen_end || cand.chunk.end.compare_exchange(seen_end, mid, AcqRel, Acquire).is_err() {
             return Steal::Raced;
@@ -384,6 +407,8 @@ impl Engine {
             abort: AtomicBool::new(false),
             jobs: AtomicUsize::new(0),
             wake: tokio::sync::Notify::new(),
+            started: Instant::now(),
+            last_queued_ms: AtomicU64::new(0),
         };
         Engine { ctx: Arc::new(ctx), target }
     }
@@ -728,6 +753,7 @@ impl Engine {
         let planned: u64 = ranges.iter().filter(|r| r.1 != UNKNOWN_END).map(|r| r.1 - r.0).sum();
         let gofs = st.bytes_planned.fetch_add(planned, Relaxed);
         st.files_queued.fetch_add(1, Relaxed);
+        ctx.last_queued_ms.store(ctx.started.elapsed().as_millis() as u64, Relaxed);
         let sz = size.map(human).unwrap_or_else(|| "?".into());
         if o.dry_run {
             let c = if open_mode == OpenMode::Keep { "-c " } else { "" };

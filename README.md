@@ -58,7 +58,7 @@ Read from `MirrorJob.cc`, `FileSet.cc` and `pgetJob.cc` (lftp 4.9):
 | | lftp | rorrim |
 |---|---|---|
 | Parallelism | `-P 1`, one file per connection | 32 streams for sftp/http, 16 for ftp, 8 local |
-| Large files | `--use-pget-n`, fixed split decided up front | **work stealing**: an idle stream takes over part of the range with the longest time left (rate measured per range), until the end of the job. The cut is proportional to speed, so both sides finish together: a stalled stream gives up almost all of its range. It does not split when the rest would finish sooner than a new connection could start. |
+| Large files | `--use-pget-n`, fixed split decided up front | **work stealing**: an idle stream takes over part of the range with the longest time left (rate measured per range), until the end of the job. The cut is proportional to speed, so both sides finish together: a stalled stream gives up almost all of its range. It does not split when the rest would finish sooner than a new connection could start. While the scan is still finding files, a stream takes only a short piece (a few seconds of work) and comes back, so files found later do not wait behind long ranges |
 | SFTP reads | 32 KiB × 16 in flight per file | server max (255 KiB on OpenSSH via `limits@openssh.com`) × 16, requests multiplexed by id |
 | SFTP connections | one per transfer | up to 8 ssh sessions shared by every stream, opened on demand. Streams move to a less loaded session as soon as one appears |
 | Directory scan | sequential per job | many listings in flight, local and remote listed together. HTTP: sizes and dates from the index when exact (nginx), `HEAD` only otherwise |
