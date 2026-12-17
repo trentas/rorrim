@@ -24,7 +24,15 @@ throughput.
 ## Install
 
 rorrim runs on Linux and macOS (it relies on Unix file APIs, so Windows is not
-supported). With Rust 1.88 or newer:
+supported). With [Homebrew](https://brew.sh), on either:
+
+```sh
+brew install trentas/tap/rorrim
+```
+
+Each [release](https://github.com/trentas/rorrim/releases) also has archives
+for macOS (Apple silicon, Intel) and Linux (x86_64, arm64). To build from
+source instead, with Rust 1.88 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/trentas/rorrim
@@ -240,7 +248,7 @@ sudo make install    # copies it to /usr/local/bin
 compiler and ssh. When something is missing it prints the package to install.
 `make install` does not rebuild if `make` has already run, so root does not need
 Rust. Other targets: `make check` runs the tests, `make uninstall` removes the
-binary, `make clean` removes `target/`, and `make distclean` also removes
+binary, `make clean` removes `target/` (and `dist/`), and `make distclean` also removes
 `config.mk`. Without `./configure`, pass the variables to make, for example
 `make install PREFIX=$HOME/.local`. `DESTDIR` works for staged installs. The
 first `make` downloads the crates: with a vendored or pre-fetched set, use
@@ -271,6 +279,12 @@ Bug reports and pull requests are welcome. Before sending a change, run
 start their own HTTP servers on localhost and need no network access.
 Performance changes are easiest to review with numbers: interleaved runs of
 the old and new binary against the same server, as in the benchmarks above.
+
+Releases: set the new version in `Cargo.toml`, merge, then tag and push it
+(`git tag -a v0.2.0 -m 'rorrim 0.2.0' && git push origin v0.2.0`). CI builds
+the archives, publishes the GitHub release and updates the Homebrew cask in
+[trentas/homebrew-tap](https://github.com/trentas/homebrew-tap). `make snapshot`
+builds the same archives locally without publishing anything.
 
 ## License
 

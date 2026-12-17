@@ -1,0 +1,111 @@
+version: 2
+
+project_name: rorrim
+
+before:
+  hooks:
+    - cargo fetch --locked
+
+# Both builds run on a macOS host (see .github/workflows/release.yml). The
+# rustup targets and, for Linux, zig and cargo-zigbuild must be installed
+# first; release.yml does that.
+builds:
+  # macOS: plain cargo. Apple's toolchain builds both architectures from
+  # either kind of Mac.
+  - id: rorrim-darwin
+    builder: rust
+    binary: rorrim
+    command: build
+    flags: [--release, --locked]
+    targets:
+      - aarch64-apple-darwin
+      - x86_64-apple-darwin
+
+  # Linux: cross-compiled with cargo-zigbuild, which links against an older
+  # glibc than the build host's, so the binary runs on older distributions.
+  # TLS is rustls with built-in roots, so no OpenSSL is linked.
+  - id: rorrim-linux
+    builder: rust
+    binary: rorrim
+    command: zigbuild
+    flags: [--release, --locked]
+    targets:
+      - x86_64-unknown-linux-gnu
+      - aarch64-unknown-linux-gnu
+
+archives:
+  - id: rorrim
+    ids: [rorrim-darwin, rorrim-linux]
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}-{{ .Version }}-{{ .Os }}-{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: SHA256SUMS
+  algorithm: sha256
+
+# A cask rather than a formula, as for the tap's other tools: goreleaser
+# deprecated `brews`, and Homebrew on Linux installs a cask whose only
+# artifact is a `binary`, so this one cask serves macOS and Linux.
+homebrew_casks:
+  - name: rorrim
+    binaries: [rorrim]
+    ids: [rorrim]
+    repository:
+      owner: trentas
+      name: homebrew-tap
+      branch: main
+      # SSH deploy key with write access to the tap alone. GITHUB_TOKEN cannot
+      # write to another repository, and a PAT with `repo` scope would reach
+      # them all. private_key takes the key itself (CI) or a path (make release).
+      git:
+        url: ssh://git@github.com/trentas/homebrew-tap.git
+        private_key: "{{ .Env.HOMEBREW_TAP_DEPLOY_KEY }}"
+        ssh_command: ssh -i {{ .KeyPath }} -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -F /dev/null
+    homepage: https://github.com/trentas/rorrim
+    description: "Fast lftp-compatible mirror -c for SFTP, FTP/FTPS and HTTP(S)"
+    license: mit
+    commit_author:
+      name: Fabio Wakim Trentini
+      email: trentas@users.noreply.github.com
+    # The binaries are unsigned, so Gatekeeper quarantines them on download and
+    # the first run stalls in an XProtect check. Strip the attribute from the
+    # whole staged path (Homebrew sets it on the directory too). on_macos keeps
+    # this a no-op on Linux, where /usr/bin/xattr does not exist.
+    # postflight_steps has no goreleaser field, hence custom_block; goreleaser
+    # renders the cask through its templates once more, hence the escaped
+    # {{staged_path}}.
+    custom_block: |
+      postflight_steps do
+        on_macos do
+          run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ "{{" }}staged_path{{ "}}" }}"], must_succeed: false
+        end
+      end
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^ci:"
+
+release:
+  draft: false
+  prerelease: auto
+  footer: |
+    ## Install
+
+    ```sh
+    brew install trentas/tap/rorrim
+    ```
+
+    Or take the archive for your system, check it with `shasum -a 256 -c SHA256SUMS`
+    (`sha256sum -c` on Linux), and put `rorrim` in your `PATH`. macOS (Apple
+    silicon and Intel) and Linux (x86_64 and arm64, glibc). The binaries are not
+    signed: outside Homebrew, macOS may need `xattr -d com.apple.quarantine rorrim`.

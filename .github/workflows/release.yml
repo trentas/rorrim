@@ -1,0 +1,84 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  # A dry run when the release setup changes: builds every archive and the
+  # cask, publishes nothing, and keeps them as an artifact to inspect.
+  pull_request:
+    paths:
+      - .goreleaser.yaml
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  goreleaser:
+    name: goreleaser (macOS host, builds macOS and Linux)
+    # macOS, because Apple's SDK is only there; Linux cross-compiles from it
+    # through zig.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # the changelog comes from git history
+
+      # No build cache: a release is built from source alone, not from what an
+      # earlier run left behind. Releases are rare; a cache buys little.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - run: cargo install --locked cargo-zigbuild
+
+      - name: the tag matches the version in Cargo.toml
+        if: env.PUBLISH == 'true'
+        run: |
+          want=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          test "$GITHUB_REF_NAME" = "v$want" || {
+            echo "tag $GITHUB_REF_NAME, but Cargo.toml says $want: rorrim --version would disagree"
+            exit 1
+          }
+
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          # Pinned: the rendered cask depends on what this version emits.
+          # Check it with `make snapshot` (or this workflow on a PR) before
+          # bumping it.
+          version: v2.20.5
+          args: ${{ env.PUBLISH == 'true' && 'release --clean' || 'release --snapshot --clean --skip=publish' }}
+        env:
+          # Publishes the release itself.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Pushes the updated cask to trentas/homebrew-tap over SSH, with a
+          # deploy key that can write to the tap alone. Rotate with:
+          #   ssh-keygen -t ed25519 -f k -N ''
+          #   gh api repos/trentas/homebrew-tap/keys -f title='goreleaser — rorrim releases' -f key="$(cat k.pub)" -F read_only=false
+          #   gh secret set HOMEBREW_TAP_DEPLOY_KEY --repo trentas/rorrim < k
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ env.PUBLISH == 'true' && secrets.HOMEBREW_TAP_DEPLOY_KEY || 'unused' }}
+
+      - name: list what was built
+        run: |
+          ls -l dist/*.tar.gz dist/SHA256SUMS
+          for a in dist/*.tar.gz; do echo "== $a"; tar tzf "$a"; done
+          cat dist/homebrew/Casks/rorrim.rb
+
+      - uses: actions/upload-artifact@v4
+        if: env.PUBLISH != 'true'
+        with:
+          name: dist
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            dist/homebrew/Casks/rorrim.rb
+          retention-days: 7
