@@ -83,6 +83,31 @@ fn default_target_is_basename() {
 }
 
 #[test]
+fn current_directory_gets_a_host_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let body = data(1000, 5);
+    let (port, _) = throttling_http_server(vec![("f.bin".into(), body.clone())], 64);
+    let url = format!("http://127.0.0.1:{port}/");
+    let host = format!("127.0.0.1:{port}");
+    for (i, args) in [vec!["-c", "-e", &url, "."], vec!["-c", "-e", &url]].into_iter().enumerate() {
+        let work = t.path().join(i.to_string());
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("mine.txt"), b"keep").unwrap();
+        for run in ["Transferred 1000 B", "Transferred 0 B"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_rorrim")).args(&args).current_dir(&work).output().unwrap();
+            let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && stdout.contains(run), "{stdout}{stderr}");
+            assert!(stderr.contains(&format!("mirroring into {host}")), "{stderr}");
+        }
+        assert_eq!(fs::read(work.join(&host).join("f.bin")).unwrap(), body);
+        // Nothing else appeared in the current directory, and -e left it alone.
+        let mut names: Vec<_> = fs::read_dir(&work).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, [host.as_str(), "mine.txt"]);
+    }
+}
+
+#[test]
 fn continue_partial_file() {
     let t = tempfile::tempdir().unwrap();
     let (src, dst) = (t.path().join("src"), t.path().join("dst"));

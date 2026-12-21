@@ -29,15 +29,17 @@ use stats::{Console, Stats, human};
 
 const EXAMPLES: &str = "\
 Examples:
-  rorrim -c sftp://user@seedbox/home/user/done .     lftp's `mirror -c .`, over SFTP
+  rorrim -c sftp://user@seedbox/home/user/done .    into ./seedbox/home/user/done
   rorrim -c -P 16 ftpes://user:pass@host/pub/iso    into ./iso, explicit FTPS
   rorrim -c -e https://mirror.example/debian/pool/ dl/
   rorrim -c --dry-run sftp://host/data .            show what would happen
   rorrim -c -X '*.part' -x '^tmp/' sftp://host/x .  exclude by glob / regex
 
-Without TARGET the base name of the source is used (like lftp); `.` mirrors
-into the current directory. Paths in ftp:// and sftp:// URLs are absolute;
-use sftp://host/~/dir for a home-relative one.";
+Without TARGET the base name of the source is used (like lftp). A remote source
+is not mirrored straight into the current directory: `.`, or no TARGET and no
+base name, means ./HOST/PATH (like wget). To fill the current directory itself,
+name it: \"$PWD\". Paths in ftp:// and sftp:// URLs are absolute; use
+sftp://host/~/dir for a home-relative one.";
 
 /// Absurdly fast mirroring of a remote directory, compatible with lftp's `mirror`.
 #[derive(Parser, Debug)]
@@ -45,7 +47,7 @@ use sftp://host/~/dir for a home-relative one.";
 struct Cli {
     /// sftp://, ftp://, ftpes:// (explicit TLS), ftps:// (implicit TLS), http(s)://, file:// or a local path
     source: String,
-    /// Local target directory [default: base name of SOURCE]
+    /// Local target directory; `.` means ./HOST/PATH [default: base name of SOURCE]
     target: Option<String>,
 
     /// Continue a mirror job: resume partial files (lftp -c)
@@ -289,6 +291,8 @@ async fn run(cli: Cli, patterns: Vec<PatternSpec>) -> Result<ExitCode> {
     let engine = Arc::new(Engine::new(opts, backend, target.clone(), stats.clone(), console.clone()));
     if cli.verbose > 0 {
         console.log(format!("rorrim: {} → {} ({parallel} streams)", engine.describe_source(), target.display()));
+    } else if !cli.quiet && location::host_dir(&loc).as_ref() == Some(&target) {
+        console.log(format!("rorrim: mirroring into {}", target.display()));
     }
 
     let started = Instant::now();

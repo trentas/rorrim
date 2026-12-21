@@ -1,6 +1,7 @@
-//! Parsing of the source argument and lftp's target-directory rules.
+//! Parsing of the source argument and the target-directory rules (lftp's, plus
+//! wget's host directory instead of the current one).
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use percent_encoding::percent_decode_str;
@@ -104,13 +105,40 @@ pub fn basename(path: &str) -> String {
 /// lftp: "If the target directory is omitted, base name of the source directory
 /// is used. [...] If the target directory ends with a slash (except the root
 /// directory) then base name of the source directory is appended."
+///
+/// Unlike lftp, a remote source is never poured into the current directory:
+/// when these rules lead there, the target is wget's `host/path` below it.
 pub fn resolve_target(src: &Location, target: Option<&str>) -> PathBuf {
     let base = basename(&src.path);
-    match target {
+    let t = match target {
         None => PathBuf::from(base),
         Some(t) if t.len() > 1 && t.ends_with('/') && base != "." => PathBuf::from(t).join(base),
         Some(t) => PathBuf::from(t),
-    }
+    };
+    if t.components().all(|c| c == Component::CurDir) { host_dir(src).unwrap_or(t) } else { t }
+}
+
+/// The directory `wget -m` saves to: `host[:port]/path`, the port only when it
+/// is not the scheme's default. The remote path is kept so that mirrors of two
+/// directories of a host do not mix (`-e` would delete one another's files).
+/// `None` for local sources.
+pub fn host_dir(src: &Location) -> Option<PathBuf> {
+    let default_port = match src.scheme {
+        Scheme::Local => return None,
+        Scheme::Sftp => Some(22),
+        Scheme::Ftp | Scheme::Ftpes => Some(21),
+        Scheme::Ftps => Some(990),
+        // The URL parser has already dropped 80 and 443.
+        Scheme::Http => None,
+    };
+    let host = match src.port {
+        Some(p) if Some(p) != default_port => format!("{}:{p}", src.host),
+        _ => src.host.clone(),
+    };
+    // An encoded `..%2F` survives URL parsing: keep only plain names, so the
+    // result stays below the current directory.
+    let plain = |c: &Component| matches!(c, Component::Normal(_));
+    Some(Path::new(&host).components().chain(Path::new(&src.path).components()).filter(plain).collect())
 }
 
 #[cfg(test)]
@@ -142,9 +170,40 @@ mod tests {
         // mirror -c .  → current directory
         assert_eq!(resolve_target(&l("."), None), PathBuf::from("."));
         assert_eq!(resolve_target(&l("sftp://h/a/b"), None), PathBuf::from("b"));
-        assert_eq!(resolve_target(&l("sftp://h/a/b"), Some(".")), PathBuf::from("."));
         assert_eq!(resolve_target(&l("sftp://h/a/b"), Some("dl/")), PathBuf::from("dl/b"));
-        assert_eq!(resolve_target(&l("sftp://h"), None), PathBuf::from("."));
         assert_eq!(resolve_target(&l("sftp://h/a/b"), Some("/")), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn current_directory_becomes_host_directory() {
+        let t = |src: &str, target: Option<&str>| resolve_target(&parse_source(src).unwrap(), target);
+        for (src, want) in [
+            ("sftp://bob@seedbox.example/home/bob/done", "seedbox.example/home/bob/done"),
+            ("sftp://h/~/dl/", "h/dl"),
+            ("sftp://h", "h"),
+            ("https://mirror.example/debian/pool/", "mirror.example/debian/pool"),
+            ("ftp://h/a%20b", "h/a b"),
+            // The port only when it is not the default one, as in wget.
+            ("http://h:8080/x/", "h:8080/x"),
+            ("https://h:443/x/", "h/x"),
+            ("sftp://h:22/x", "h/x"),
+            ("sftp://h:2222/x", "h:2222/x"),
+            ("ftpes://h:21/x", "h/x"),
+            ("ftps://h:990/x", "h/x"),
+            // Never above the current directory.
+            ("sftp://h/..%2F..%2Fetc", "h/etc"),
+        ] {
+            assert_eq!(t(src, Some(".")), PathBuf::from(want), "{src}");
+        }
+        // No target and no base name to use: that is the current directory too.
+        assert_eq!(t("https://h/", None), PathBuf::from("h"));
+        assert_eq!(t("sftp://h/", Some("./")), PathBuf::from("h"));
+        // A directory that was named is used as it is.
+        assert_eq!(t("https://h/a/", Some("dl")), PathBuf::from("dl"));
+        assert_eq!(t("https://h/a/", Some("..")), PathBuf::from(".."));
+        assert_eq!(t("https://h/a/", Some("/data")), PathBuf::from("/data"));
+        // Local sources have no host.
+        assert_eq!(t("/a/b", Some(".")), PathBuf::from("."));
+        assert_eq!(t("file:///a/b", Some(".")), PathBuf::from("."));
     }
 }
