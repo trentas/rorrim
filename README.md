@@ -9,7 +9,7 @@ Install it with `brew install trentas/tap/rorrim` on macOS or Linux, or see
 [Install](#install).
 
 ```sh
-rorrim -c sftp://user@seedbox/home/user/done .      # = lftp's  mirror -c .
+rorrim -c sftp://user@seedbox/home/user/done .      # into ./seedbox/home/user/done
 rorrim -c ftpes://user:pass@host/pub/iso            # into ./iso (explicit TLS)
 rorrim -c -e https://mirror.example/debian/pool/ dl/
 rorrim -c --dry-run sftp://host/data .
@@ -178,6 +178,23 @@ the URL, `-u user,pass` or `RORRIM_PASSWORD`. For SFTP, rorrim runs your `ssh`,
 so keys, agent, `~/.ssh/config` and ProxyJump work. A password is handed to ssh
 through `SSH_ASKPASS`, so no tty is needed.
 
+### Where the files go
+
+| Target | `sftp://host/pub/iso` goes to |
+|---|---|
+| none | `./iso` (as lftp) |
+| `dl` | `dl` |
+| `dl/` | `dl/iso` (as lftp) |
+| `.` | `./host/pub/iso` (as `wget -m`) |
+| `"$PWD"` | the current directory itself |
+
+A remote source is never poured into the current directory unless you name it.
+Where lftp's rules would do that (`.`, or no target and a source with no base
+name, like `https://host/`), rorrim creates the host's directory, with the remote
+path inside, and prints where it is mirroring to. The port is part of the name
+when it is not the default one: `host:8080/pub/iso`. Local sources have no host,
+so `rorrim /some/dir .` does fill the current directory.
+
 ## Live view
 
 On a terminal, rorrim shows a full-screen live view (on stderr) once a run has
@@ -219,6 +236,9 @@ core and made no measurable difference to transfer time.
 
 ## Differences from lftp
 
+* The target `.` means `./host/path`, as in wget, not the current directory (see
+  [Where the files go](#where-the-files-go)). To continue a mirror that lftp
+  made with `mirror -c .`, use `"$PWD"` as the target.
 * `-P` counts streams rather than files. Large files are split automatically:
   `--use-pget-n 1` turns that off.
 * FTP LIST-only servers (vsftpd): after each download rorrim asks `MDTM` for
